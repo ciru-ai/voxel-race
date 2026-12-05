@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# ./race                                                    → demo (mock model, no GPU)
+# ./race --upstream http://localhost:8000/v1 --model main   → any OpenAI-compatible endpoint
+# ./race <config-name>                                      → configs/<config-name>.json
+# Extra args pass through (e.g. --port 7091, --api-key '$OPENAI_API_KEY', --go, --no-tools).
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cfg="$here/race.config.json"
+if [ $# -gt 0 ] && [[ "$1" != --* ]]; then cfg="$here/configs/$1.json"; shift; fi
+port=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$cfg','utf8')).port||7090)")
+for a in "$@"; do [ "${prev:-}" = "--port" ] && port="$a"; prev="$a"; done
+( sleep 1.5; (command -v xdg-open >/dev/null && xdg-open "http://127.0.0.1:$port/") || (command -v open >/dev/null && open "http://127.0.0.1:$port/") || true ) >/dev/null 2>&1 &
+exec node "$here/server.mjs" --config "$cfg" "$@"

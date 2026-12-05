@@ -1,0 +1,28 @@
+{
+  "port": 7090,
+  "title": "8-World Voxel Benchmark",
+  "subtitle": "8 agents · 8 worlds · one at a time is boring",
+  "benchmarkRepo": "https://github.com/ivanfioravanti/8-world-voxel-benchmark",
+  "benchmarkDir": "bench",
+  "runsDir": "runs",
+  "countdown": 3,
+
+  "upstream": "mock",
+  "model": "demo-model",
+  "label": "DEMO · mock model",
+  "demoSpeed": 2.5,
+  "command": "node \"$RACE_HARNESS/agents/demo-agent.mjs\"",
+
+  "prompt": "Read AGENTS.md. You are lane {lane} of a parallel run where eight agents each build one world at the same time. Do Phase 1 for the `{world}` folder only: read `{world}/prompt.md` and create `{world}/index.html` as a single self-contained HTML file, then verify it renders with zero console errors. Skip the other seven folders, the contact sheet, the stats file and the videos. Do not modify any prompt.md or the root index.html. Stop when `{world}/index.html` is finished.",
+
+  "lanes": [
+    { "world": "medieval-castle" },
+    { "world": "mediterranean-harbor" },
+    { "world": "floating-sky-island" },
+    { "world": "pirate-cove" },
+    { "world": "jungle-temple" },
+    { "world": "treehouse-village" },
+    { "world": "cyberpunk-alley" },
+    { "world": "alpine-village" }
+  ]
+}

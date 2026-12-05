@@ -1,0 +1,28 @@
+{
+  "port": 7090,
+  "title": "8-World Voxel Benchmark",
+  "subtitle": "8 agents · 8 worlds · one at a time is boring",
+  "benchmarkRepo": "https://github.com/ivanfioravanti/8-world-voxel-benchmark",
+  "benchmarkDir": "bench",
+  "runsDir": "runs",
+  "countdown": 3,
+
+  "upstream": "http://127.0.0.1:8000",
+  "apiKey": "$OPENAI_API_KEY",
+  "model": "main",
+  "label": "OpenAI-Compatible Endpoint",
+  "command": "node \"$RACE_HARNESS/agents/openai-agent.mjs\"",
+
+  "prompt": "Read AGENTS.md. You are lane {lane} of a parallel speedrun where eight agents each build one world at the same time. Do Phase 1 for the `{world}` folder only: read `{world}/prompt.md` and create `{world}/index.html` as a single self-contained HTML file. Do NOT launch a browser, take screenshots, or record videos (the live race harness renders your HTML automatically). Skip the other seven folders, the contact sheet, and the stats file. Do not modify any prompt.md or the root index.html. Stop immediately once `{world}/index.html` is written.",
+
+  "lanes": [
+    { "world": "medieval-castle" },
+    { "world": "mediterranean-harbor" },
+    { "world": "floating-sky-island" },
+    { "world": "pirate-cove" },
+    { "world": "jungle-temple" },
+    { "world": "treehouse-village" },
+    { "world": "cyberpunk-alley" },
+    { "world": "alpine-village" }
+  ]
+}

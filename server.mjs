@@ -1,0 +1,616 @@
+#!/usr/bin/env node
+// Voxel Race — live visual harness for the 8-World Voxel Benchmark.
+// One agent per world, all eight at once. Every agent talks to its model through
+// this server's metering proxy, so tokens and tok/s are measured from the actual
+// stream regardless of which agent CLI is used.
+
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { mockHandler } from './lib/mock.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const args = process.argv.slice(2);
+const argVal = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
+const CONFIG_PATH = path.resolve(argVal('--config', path.join(HERE, 'race.config.json')));
+const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+const PORT = Number(argVal('--port', cfg.port || 7090));
+const HOST = argVal('--host', cfg.host || '127.0.0.1');
+const SELF = `http://127.0.0.1:${PORT}`;
+
+// CLI overrides so anyone can point voxel-race at any OpenAI-compatible endpoint
+// without editing a JSON file:
+//   ./race --upstream http://localhost:8000/v1 --model my-model [--api-key $OPENAI_API_KEY]
+const normUpstream = (u) => (u && u !== 'mock' ? u.replace(/\/+$/, '').replace(/\/v1$/i, '') : u);
+const cliUpstream = argVal('--upstream', null);
+const cliModel = argVal('--model', null);
+const cliApiKey = argVal('--api-key', null);
+const cliLabel = argVal('--label', null);
+const cliCommand = argVal('--command', null);
+if (cliUpstream) {
+  cfg.upstream = normUpstream(cliUpstream);
+  if (!cliCommand && (!cfg.command || cfg.command.includes('demo-agent.mjs'))) {
+    cfg.command = 'node "$RACE_HARNESS/agents/openai-agent.mjs"';
+  }
+  if (cfg.apiKey == null && cliApiKey == null && process.env.OPENAI_API_KEY) {
+    cfg.apiKey = '$OPENAI_API_KEY';
+  }
+}
+if (cliModel) cfg.model = cliModel;
+if (cliApiKey != null) cfg.apiKey = cliApiKey;
+if (cliLabel) cfg.label = cliLabel;
+else if (cliModel && !cfg.label?.includes(cliModel)) cfg.label = cliModel;
+if (cliCommand) cfg.command = cliCommand;
+if (args.includes('--no-tools')) cfg.env = { ...(cfg.env || {}), RACE_NO_TOOLS: '1' };
+
+const WORLDS = [
+  ['medieval-castle', 'Medieval Castle'],
+  ['mediterranean-harbor', 'Mediterranean Harbor'],
+  ['floating-sky-island', 'Floating Sky Island'],
+  ['pirate-cove', 'Pirate Cove'],
+  ['jungle-temple', 'Jungle Temple'],
+  ['treehouse-village', 'Treehouse Village'],
+  ['cyberpunk-alley', 'Cyberpunk Alley'],
+  ['alpine-village', 'Alpine Village'],
+];
+
+const envRef = (v) => (typeof v === 'string' && v.startsWith('$') ? process.env[v.slice(1)] || '' : v || '');
+
+// ---------------------------------------------------------------- lanes
+const laneCfg = (cfg.lanes || WORLDS.map(([w]) => ({ world: w }))).slice(0, 8);
+const lanes = laneCfg.map((lc, i) => {
+  const w = WORLDS.find(([id]) => id === lc.world) || WORLDS[i];
+  return {
+    i, world: w[0], name: lc.name || w[1],
+    model: lc.model || cfg.model || 'model',
+    label: lc.label || lc.model || cfg.label || cfg.model || '',
+    upstream: normUpstream(lc.upstream || cfg.upstream || 'mock'),
+    apiKey: lc.apiKey ?? cfg.apiKey,
+    command: lc.command || cfg.command,
+    env: { ...(cfg.env || {}), ...(lc.env || {}) },
+  };
+});
+
+let run = null; // the current race
+function freshRun() {
+  return {
+    id: null, dir: null, phase: 'idle', // idle | countdown | racing | finished
+    goAt: 0, endAt: 0,
+    lanes: lanes.map((l) => ({
+      tokensDone: 0, promptTokens: 0, requests: 0, inflight: new Set(),
+      ratio: 1, genMs: 0, genTokens: 0, window: [], state: 'waiting', tool: '',
+      done: false, finishAt: 0, exitCode: null, rank: 0, proc: null,
+      file: null, tail: [], peak: 0, dir: null, hist: [], share: [],
+    })),
+    aggPeak: 0, aggHist: [],
+  };
+}
+run = freshRun();
+
+// ---------------------------------------------------------------- SSE to dashboards
+const clients = new Set();
+function broadcast(type, data) {
+  const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const c of clients) c.write(msg);
+}
+
+// ---------------------------------------------------------------- metering
+const WINDOW_MS = 1500;
+
+function laneTokens(L) {
+  let live = 0;
+  for (const r of L.inflight) live += r.live;
+  return Math.round(L.tokensDone + live);
+}
+
+function laneRate(L, now) {
+  if (L.window.length && now - L.window[0][0] > WINDOW_MS) L.window = L.window.filter((e) => now - e[0] <= WINDOW_MS);
+  if (!L.window.length) return 0;
+  let sum = 0, oldest = now; for (const [t, n] of L.window) { sum += n; if (t < oldest) oldest = t; }
+  // Average over the window, but over less time while a lane has only just
+  // started producing tokens so the first second isn't under-read.
+  const span = Math.min(WINDOW_MS, Math.max(300, now - oldest));
+  return (sum / span) * 1000;
+}
+
+// Decode the JSON-string escapes inside streamed tool arguments so the panel
+// shows the code being written instead of "\n" soup.
+function makeUnescaper() {
+  let pend = '';
+  return (s) => {
+    s = pend + s; pend = '';
+    let out = '';
+    for (let k = 0; k < s.length; k++) {
+      const ch = s[k];
+      if (ch !== '\\') { out += ch; continue; }
+      if (k === s.length - 1) { pend = '\\'; break; }
+      const nx = s[++k];
+      if (nx === 'n') out += '\n'; else if (nx === 't') out += '  ';
+      else if (nx === 'r') {} else if (nx === 'u') {
+        const hex = s.slice(k + 1, k + 5);
+        if (hex.length < 4) { pend = '\\u' + hex; break; }
+        out += String.fromCharCode(parseInt(hex, 16) || 63); k += 4;
+      } else out += nx;
+    }
+    return out;
+  };
+}
+
+function newMeter(li) {
+  const L = run.lanes[li];
+  const r = { li, est: 0, live: 0, exact: null, prompt: null, firstAt: 0, lastAt: 0, unesc: makeUnescaper(), startAt: Date.now() };
+  L.inflight.add(r); L.requests++;
+  if (!L.done) L.state = 'prefill';
+  return r;
+}
+
+function emit(r, kind, text) {
+  if (!text) return;
+  const L = run.lanes[r.li];
+  const now = Date.now();
+  const prev = r.lastAt;
+  if (!r.firstAt) r.firstAt = now;
+  r.lastAt = now;
+  // Local servers send ~1 token per chunk; batched/MTP chunks carry more.
+  const est = text.length <= 5 ? 1 : Math.max(1, text.length / 3.8);
+  r.est += est;
+  const n = est * L.ratio;
+  r.live += n;
+  // A server that holds tokens back (buffered tool arguments, non-streamed
+  // replies) delivers them in one burst: spread the burst over the silent gap
+  // it covers instead of reading it as an instantaneous spike.
+  if (prev && n > 8 && now - prev > 150) {
+    const k = Math.min(12, Math.ceil((now - prev) / 150));
+    for (let j = 1; j <= k; j++) L.window.push([prev + ((now - prev) * j) / k, n / k]);
+  } else L.window.push([now, n]);
+  L.share.push([now, n]);
+  if (!L.done) L.state = kind === 'tool' ? 'writing' : kind === 'think' ? 'thinking' : 'talking';
+  if (est > 150 && run.dir) {
+    fs.appendFile(path.join(run.dir, 'bursts.log'), `${new Date(now).toISOString()} lane ${r.li + 1} ${kind} chars=${text.length} est=${Math.round(est)} silentMs=${prev ? now - prev : 'first'} stream=${r.sse} ${JSON.stringify(text.slice(0, 80))}\n`, () => {});
+  }
+  const shown = kind === 'tool' ? r.unesc(text) : text;
+  const last = L.tail[L.tail.length - 1];
+  if (last && last.k === kind) last.t += shown; else L.tail.push({ k: kind, t: shown });
+}
+
+function endMeter(r) {
+  const L = run.lanes[r.li];
+  if (!L.inflight.has(r)) return;
+  L.inflight.delete(r);
+  const final = r.exact ?? r.live;
+  if (r.exact != null && r.est > 20) L.ratio = 0.5 * L.ratio + 0.5 * (r.exact / r.est);
+  L.tokensDone += final;
+  if (r.prompt != null) L.promptTokens += r.prompt;
+  if (r.firstAt && r.lastAt > r.firstAt) { L.genMs += r.lastAt - r.firstAt; L.genTokens += final; }
+  if (!L.inflight.size && !L.done) L.state = 'tools';
+}
+
+function onEvent(r, o) {
+  if (!o || typeof o !== 'object') return;
+  const L = run.lanes[r.li];
+  // OpenAI chat completions
+  if (Array.isArray(o.choices)) {
+    for (const c of o.choices) {
+      const d = c.delta || c.message || {};
+      emit(r, 'think', d.reasoning_content || d.reasoning || d.thinking);
+      emit(r, 'text', typeof d.content === 'string' ? d.content : '');
+      for (const tc of d.tool_calls || []) {
+        if (tc.function?.name) { L.tool = tc.function.name; L.tail.push({ k: 'call', t: `\n▸ ${tc.function.name}\n` }); }
+        emit(r, 'tool', tc.function?.arguments);
+      }
+    }
+  }
+  if (o.usage) {
+    const u = o.usage;
+    if (u.completion_tokens != null) r.exact = u.completion_tokens;
+    if (u.output_tokens != null) r.exact = u.output_tokens;
+    if (u.prompt_tokens != null) r.prompt = u.prompt_tokens;
+    if (u.input_tokens != null) r.prompt = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+  }
+  switch (o.type) {
+    // OpenAI Responses API
+    case 'response.output_text.delta': emit(r, 'text', o.delta); break;
+    case 'response.reasoning_text.delta':
+    case 'response.reasoning_summary_text.delta': emit(r, 'think', o.delta); break;
+    case 'response.function_call_arguments.delta':
+    case 'response.custom_tool_call_input.delta': emit(r, 'tool', o.delta); break;
+    case 'response.output_item.added':
+      if (o.item?.name) { L.tool = o.item.name; L.tail.push({ k: 'call', t: `\n▸ ${o.item.name}\n` }); }
+      break;
+    case 'response.completed': case 'response.done':
+      if (o.response?.usage) { r.exact = o.response.usage.output_tokens; r.prompt = o.response.usage.input_tokens; }
+      break;
+    // Anthropic Messages
+    case 'message_start': if (o.message?.usage) onEvent(r, { usage: o.message.usage }); break;
+    case 'content_block_start':
+      if (o.content_block?.type === 'tool_use') { L.tool = o.content_block.name; L.tail.push({ k: 'call', t: `\n▸ ${o.content_block.name}\n` }); }
+      break;
+    case 'content_block_delta': {
+      const d = o.delta || {};
+      if (d.type === 'text_delta') emit(r, 'text', d.text);
+      else if (d.type === 'thinking_delta') emit(r, 'think', d.thinking);
+      else if (d.type === 'input_json_delta') emit(r, 'tool', d.partial_json);
+      break;
+    }
+  }
+  // llama.cpp final timings
+  if (o.timings?.predicted_n != null && r.exact == null) r.exact = o.timings.predicted_n;
+}
+
+function makeSSEParser(r) {
+  let buf = '';
+  return (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      try { onEvent(r, JSON.parse(data)); } catch {}
+    }
+  };
+}
+
+// ---------------------------------------------------------------- proxy
+function laneFromRequest(req, url) {
+  const m = url.pathname.match(/^\/lane\/(\d+)(\/.*)?$/);
+  if (m) return { li: Number(m[1]) - 1, rest: m[2] || '/' };
+  const h = req.headers['x-race-lane'];
+  const auth = (req.headers.authorization || req.headers['x-api-key'] || '').replace(/^Bearer\s+/i, '');
+  const k = auth.match(/^race-lane-(\d+)$/);
+  const n = h ? Number(h) : k ? Number(k[1]) : NaN;
+  if (n >= 1 && n <= 8) return { li: n - 1, rest: url.pathname };
+  return null;
+}
+
+function proxy(req, res, li, rest, search) {
+  const lane = lanes[li];
+  if (!lane) { res.writeHead(404); return res.end('no such lane'); }
+  const base = lane.upstream === 'mock' ? `${SELF}/mock` : lane.upstream.replace(/\/$/, '');
+  const target = new URL(base + rest + search);
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    let body = Buffer.concat(chunks);
+    let isGen = req.method === 'POST' && /(chat\/completions|\/responses|\/messages|\/completions)$/.test(rest);
+    if (isGen && body.length) {
+      try {
+        const j = JSON.parse(body.toString('utf8'));
+        if (/\/messages\/count_tokens$/.test(rest)) isGen = false;
+        if (j.stream && /chat\/completions$/.test(rest) && !j.stream_options?.include_usage) {
+          j.stream_options = { ...(j.stream_options || {}), include_usage: true };
+          body = Buffer.from(JSON.stringify(j));
+        }
+      } catch {}
+    }
+    const headers = { ...req.headers };
+    for (const h of ['host', 'connection', 'content-length', 'accept-encoding', 'x-race-lane', 'keep-alive', 'transfer-encoding']) delete headers[h];
+    headers['x-race-lane'] = String(li + 1);
+    const key = envRef(lane.apiKey);
+    const sentKey = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || req.headers['x-api-key'] || '';
+    if (key) {
+      if (headers['x-api-key']) headers['x-api-key'] = key; else headers.authorization = `Bearer ${key}`;
+    } else if (/^race-lane-\d+$/.test(sentKey)) { delete headers.authorization; delete headers['x-api-key']; }
+    headers['content-length'] = String(body.length);
+    const meter = isGen && run.phase !== 'idle' ? newMeter(li) : null;
+    const mod = target.protocol === 'https:' ? https : http;
+    const up = mod.request(target, { method: req.method, headers }, (ur) => {
+      const h2 = { ...ur.headers }; delete h2['content-length']; delete h2.connection; delete h2['transfer-encoding'];
+      res.writeHead(ur.statusCode, h2);
+      const sse = /event-stream/.test(ur.headers['content-type'] || '');
+      if (meter) meter.sse = sse;
+      const feed = meter && sse ? makeSSEParser(meter) : null;
+      const jsonBuf = meter && !sse ? [] : null;
+      ur.on('data', (c) => { res.write(c); if (feed) feed(c.toString('utf8')); else if (jsonBuf) jsonBuf.push(c); });
+      ur.on('end', () => {
+        if (jsonBuf) { try { onEvent(meter, JSON.parse(Buffer.concat(jsonBuf).toString('utf8'))); } catch {} }
+        if (meter) endMeter(meter);
+        res.end();
+      });
+      ur.on('error', () => { if (meter) endMeter(meter); res.end(); });
+    });
+    up.on('error', (e) => {
+      if (meter) endMeter(meter);
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: `voxel-race proxy: upstream ${base} unreachable: ${e.message}` } }));
+    });
+    res.on('close', () => { if (meter && !res.writableFinished) { endMeter(meter); up.destroy(); } });
+    up.end(body);
+  });
+}
+
+// ---------------------------------------------------------------- race control
+function ensureBenchmark() {
+  const dir = path.resolve(HERE, cfg.benchmarkDir || 'bench');
+  if (!fs.existsSync(path.join(dir, 'AGENTS.md'))) {
+    execFileSync('git', ['clone', '--quiet', '--depth', '1', cfg.benchmarkRepo, dir], { stdio: 'inherit' });
+  }
+  return dir;
+}
+
+function prepareRun() {
+  const src = ensureBenchmark();
+  const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+  run = freshRun();
+  run.id = stamp;
+  run.dir = path.resolve(HERE, cfg.runsDir || 'runs', stamp);
+  fs.mkdirSync(run.dir, { recursive: true });
+  lanes.forEach((l, i) => {
+    const d = path.join(run.dir, `lane-${i + 1}-${l.world}`);
+    execFileSync('git', ['clone', '--quiet', '--no-hardlinks', src, d]);
+    run.lanes[i].dir = d;
+  });
+  fs.writeFileSync(path.join(run.dir, 'race-config.json'), JSON.stringify({ config: cfg, lanes }, null, 2));
+}
+
+function fill(tpl, l, i) {
+  return tpl.replaceAll('{world}', l.world).replaceAll('{name}', l.name).replaceAll('{lane}', String(i + 1)).replaceAll('{model}', l.model);
+}
+
+function launchLane(i) {
+  const l = lanes[i], L = run.lanes[i];
+  if (!l.command) { L.state = 'external'; return; }
+  const prompt = fill(cfg.prompt, l, i);
+  const env = {
+    ...process.env, ...Object.fromEntries(Object.entries(l.env).map(([k, v]) => [k, fill(String(v), l, i)])),
+    RACE_LANE: String(i + 1), RACE_WORLD: l.world, RACE_NAME: l.name, RACE_MODEL: l.model,
+    RACE_PROMPT: prompt, RACE_DIR: L.dir, RACE_HARNESS: HERE,
+    RACE_BASE_URL: `${SELF}/lane/${i + 1}`, RACE_OPENAI_BASE_URL: `${SELF}/lane/${i + 1}/v1`,
+    RACE_API_KEY: `race-lane-${i + 1}`,
+  };
+  const log = fs.openSync(path.join(run.dir, `lane-${i + 1}.log`), 'a');
+  const cmd = fill(l.command, l, i);
+  fs.writeSync(log, `$ ${cmd}\n\n`);
+  const p = spawn('bash', ['-c', cmd], { cwd: L.dir, env, stdio: ['ignore', log, log], detached: true });
+  L.proc = p; L.state = 'prefill';
+  p.on('exit', (code) => { L.exitCode = code; L.proc = null; finishLane(i, code === 0 ? 'done' : 'failed'); });
+}
+
+function finishLane(i, how = 'done') {
+  const L = run.lanes[i];
+  if (L.done || run.phase === 'idle' || run.phase === 'countdown') return;
+  L.done = true; L.finishAt = Date.now(); L.state = how;
+  if (how === 'done') L.rank = run.lanes.filter((x) => x.rank).length + 1;
+  if (run.lanes.every((x) => x.done)) { run.phase = 'finished'; run.endAt = Date.now(); writeResults(); generateContactSheet(false); }
+}
+
+function unfinishLane(i) {
+  const L = run.lanes[i];
+  if (!L.done) return;
+  const r = L.rank;
+  L.done = false; L.finishAt = 0; L.state = L.proc ? 'tools' : 'waiting'; L.rank = 0;
+  if (r) for (const x of run.lanes) if (x.rank > r) x.rank--;
+  if (run.phase === 'finished') { run.phase = 'racing'; run.endAt = 0; }
+}
+
+function writeResults() {
+  if (!run.dir) return;
+  const out = {
+    benchmark: '8-World Voxel Art Benchmark', harness: 'voxel-race', run: run.id,
+    startedAt: new Date(run.goAt).toISOString(), wallSeconds: ((run.endAt || Date.now()) - run.goAt) / 1000,
+    peakAggregateTokPerSec: Math.round(run.aggPeak * 10) / 10,
+    lanes: lanes.map((l, i) => {
+      const L = run.lanes[i];
+      return {
+        lane: i + 1, world: l.world, model: l.model, upstream: l.upstream,
+        outputTokens: Math.round(L.tokensDone), promptTokens: L.promptTokens, requests: L.requests,
+        seconds: L.finishAt ? (L.finishAt - run.goAt) / 1000 : null, rank: L.rank || null, exitCode: L.exitCode,
+        avgDecodeTokPerSec: L.genMs ? Math.round((L.genTokens / L.genMs) * 10000) / 10 : null,
+        peakTokPerSec: Math.round(L.peak * 10) / 10,
+        fileBytes: L.file?.size ?? null,
+      };
+    }),
+  };
+  fs.writeFileSync(path.join(run.dir, 'race-results.json'), JSON.stringify(out, null, 2));
+}
+
+function startRace() {
+  if (run.phase === 'countdown' || run.phase === 'racing') return;
+  prepareRun();
+  run.phase = 'countdown';
+  run.goAt = Date.now() + (cfg.countdown ?? 3) * 1000;
+  broadcast('hello', snapshot());
+  setTimeout(() => {
+    if (run.phase !== 'countdown') return;
+    run.phase = 'racing'; run.goAt = Date.now();
+    lanes.forEach((_, i) => launchLane(i));
+  }, run.goAt - Date.now());
+}
+
+function stopAll() {
+  for (const L of run.lanes) if (L.proc) { try { process.kill(-L.proc.pid, 'SIGTERM'); } catch {} }
+}
+
+let sheetState = { busy: false, ready: false, error: null, v: 0 };
+function activeRunDir() {
+  if (run.dir) return run.dir;
+  try {
+    const runsRoot = path.resolve(HERE, cfg.runsDir || 'runs');
+    const dirs = fs.readdirSync(runsRoot).sort().reverse();
+    if (dirs.length) return path.join(runsRoot, dirs[0]);
+  } catch {}
+  return null;
+}
+function generateContactSheet(force = false) {
+  const dir = activeRunDir();
+  if (!dir) return;
+  const out = path.join(dir, 'contact-sheet.png');
+  if (!force && fs.existsSync(out)) {
+    sheetState = { busy: false, ready: true, error: null, v: sheetState.v + 1 };
+    broadcast('sheet', sheetState);
+    return;
+  }
+  if (sheetState.busy) return;
+  if (run.dir) writeResults();
+  sheetState = { busy: true, ready: fs.existsSync(out), error: null, v: sheetState.v };
+  broadcast('sheet', sheetState);
+  const child = spawn(process.execPath, [path.join(HERE, 'lib', 'contact-sheet.mjs'), '--run', dir, '--base', SELF], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let errTxt = '';
+  child.stderr.on('data', (d) => { errTxt += d.toString(); });
+  child.on('exit', (code) => {
+    sheetState = { busy: false, ready: code === 0 && fs.existsSync(out), error: code === 0 ? null : (errTxt.trim().slice(-240) || `exit ${code}`), v: sheetState.v + 1 };
+    broadcast('sheet', sheetState);
+  });
+}
+
+function resetRace() { stopAll(); run = freshRun(); sheetState = { busy: false, ready: false, error: null, v: 0 }; broadcast('hello', snapshot()); }
+
+// ---------------------------------------------------------------- file watcher
+function pollFiles() {
+  if (!run.dir) return;
+  run.lanes.forEach((L, i) => {
+    const f = path.join(L.dir, lanes[i].world, 'index.html');
+    let st; try { st = fs.statSync(f); } catch { return; }
+    if (L.file && L.file.mtime === st.mtimeMs && L.file.size === st.size) return;
+    let txt = ''; try { txt = fs.readFileSync(f, 'utf8'); } catch { return; }
+    L.file = { mtime: st.mtimeMs, size: st.size, lines: txt.split('\n').length, complete: /<\/html>\s*$/i.test(txt.trim()) || /<\/html>/i.test(txt.slice(-400)), v: (L.file?.v || 0) + 1 };
+    broadcast('file', { lane: i, ...L.file });
+  });
+}
+setInterval(pollFiles, 400);
+
+// ---------------------------------------------------------------- server-side counter (cross-check)
+// vLLM / SGLang / llama.cpp expose a cumulative generated-token counter; its rate
+// is shown under the gauge as an independent check of the proxy's measurement.
+const METRIC_RE = /^(vllm:generation_tokens_total|sglang:generation_tokens_total|llamacpp:tokens_predicted_total)(\{[^}]*\})?\s+([0-9.eE+]+)/;
+let serverRate = null; const serverHist = [];
+const metricsUrls = [...new Set(lanes.map((l) => l.upstream).filter((u) => u !== 'mock'))].map((u) => cfg.metricsUrl || u.replace(/\/$/, '') + '/metrics');
+async function pollMetrics() {
+  if (!metricsUrls.length || cfg.metricsUrl === false) return;
+  let total = 0, ok = false;
+  for (const u of metricsUrls) {
+    try {
+      const txt = await (await fetch(u, { signal: AbortSignal.timeout(2000) })).text();
+      for (const line of txt.split('\n')) { const m = line.match(METRIC_RE); if (m) { total += Number(m[3]); ok = true; } }
+    } catch {}
+  }
+  if (!ok) { serverRate = null; return; }
+  const now = Date.now(); serverHist.push([now, total]);
+  while (serverHist.length > 2 && now - serverHist[0][0] > 2500) serverHist.shift();
+  const [t0, v0] = serverHist[0];
+  serverRate = now > t0 ? Math.max(0, ((total - v0) / (now - t0)) * 1000) : null;
+}
+setInterval(pollMetrics, 500);
+
+// ---------------------------------------------------------------- ticks
+// With a server-side counter, the gauge shows the server's true generation rate
+// and lane speeds are that rate split by each generating lane's share of the
+// tokens received over the last 10 s. This keeps lane speeds live even when the
+// server delivers a lane's stream in bursts (e.g. vLLM tool parsers under load).
+const SHARE_MS = 10000;
+function laneRates(now) {
+  const raw = run.lanes.map((L) => laneRate(L, now));
+  if (serverRate == null || run.phase !== 'racing') return { rates: raw, agg: raw.reduce((a, b) => a + b, 0), source: 'proxy' };
+  const w = run.lanes.map((L) => {
+    if (L.share.length && now - L.share[0][0] > SHARE_MS) L.share = L.share.filter((e) => now - e[0] <= SHARE_MS);
+    if (L.done || !L.inflight.size) return 0;
+    let sum = 0; for (const [, n] of L.share) sum += n;
+    return Math.max(sum, 1);
+  });
+  const tot = w.reduce((a, b) => a + b, 0);
+  return { rates: w.map((x) => (tot ? (serverRate * x) / tot : 0)), agg: tot ? serverRate : 0, source: 'server' };
+}
+
+function laneView(i, now, rate) {
+  const L = run.lanes[i];
+  return {
+    tokens: laneTokens(L), rate: Math.round(rate * 10) / 10,
+    avg: L.genMs > 1500 ? Math.round((L.genTokens / L.genMs) * 10000) / 10 : null,
+    state: L.state, tool: L.tool, done: L.done, rank: L.rank, finishAt: L.finishAt,
+    peak: Math.round(L.peak * 10) / 10, requests: L.requests, exitCode: L.exitCode,
+  };
+}
+
+function snapshot() {
+  const now = Date.now();
+  return {
+    title: cfg.title || '8-World Voxel Benchmark', subtitle: cfg.subtitle || '', now,
+    phase: run.phase, goAt: run.goAt, endAt: run.endAt, aggPeak: run.aggPeak, gaugeMax: cfg.gaugeMax || null,
+    lanes: lanes.map((l, i) => ({ world: l.world, name: l.name, model: l.model, label: l.label, ...laneView(i, now, 0), file: run.lanes[i].file, hist: run.lanes[i].hist })),
+    aggHist: run.aggHist,
+    sheet: sheetState,
+  };
+}
+
+let lastHist = 0;
+setInterval(() => {
+  const now = Date.now();
+  const lr = laneRates(now);
+  const views = lanes.map((_, i) => laneView(i, now, lr.rates[i]));
+  const agg = lr.agg;
+  views.forEach((v, i) => {
+    const L = run.lanes[i];
+    if (v.rate > L.peak) L.peak = v.rate;
+    const segs = L.tail.splice(0);
+    v.tail = segs;
+  });
+  if (agg > run.aggPeak) run.aggPeak = agg;
+  if (run.phase === 'racing' && now - lastHist >= 500) {
+    lastHist = now;
+    run.aggHist.push(Math.round(agg));
+    views.forEach((v, i) => run.lanes[i].hist.push(Math.round(v.rate)));
+  }
+  broadcast('tick', { now, source: lr.source, phase: run.phase, goAt: run.goAt, endAt: run.endAt, agg: Math.round(agg * 10) / 10, aggPeak: Math.round(run.aggPeak), lanes: views });
+}, 100);
+
+// ---------------------------------------------------------------- http
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.wasm': 'application/wasm', '.mp4': 'video/mp4', '.woff2': 'font/woff2' };
+function serveFile(res, root, rel) {
+  const f = path.resolve(root, '.' + decodeURIComponent(rel));
+  if (!f.startsWith(path.resolve(root))) { res.writeHead(403); return res.end(); }
+  fs.readFile(f, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'content-type': MIME[path.extname(f)] || 'application/octet-stream', 'cache-control': 'no-store' });
+    res.end(data);
+  });
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, SELF);
+  const p = url.pathname;
+  if (p.startsWith('/mock/')) return mockHandler(req, res, { lanes, speed: cfg.demoSpeed || 1 });
+  const lane = laneFromRequest(req, url);
+  if (lane) return proxy(req, res, lane.li, lane.rest, url.search);
+  if (p === '/events') {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+    res.write(`event: hello\ndata: ${JSON.stringify(snapshot())}\n\n`);
+    clients.add(res); req.on('close', () => clients.delete(res));
+    return;
+  }
+  if (p.startsWith('/api/') && req.method === 'POST') {
+    const m = p.match(/^\/api\/lane\/(\d+)\/(done|undone)$/);
+    if (p === '/api/start') startRace();
+    else if (p === '/api/reset') resetRace();
+    else if (p === '/api/contact-sheet') { generateContactSheet(url.searchParams.get('force') === '1'); res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ ok: true, sheet: sheetState })); }
+    else if (m) { const i = Number(m[1]) - 1; if (m[2] === 'done') finishLane(i, 'done'); else unfinishLane(i); }
+    else { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, phase: run.phase, run: run.id }));
+  }
+  if (p === '/api/contact-sheet.png') {
+    const dir = activeRunDir();
+    if (!dir) { res.writeHead(404); return res.end('no run'); }
+    return serveFile(res, dir, '/contact-sheet.png');
+  }
+  const pv = p.match(/^\/preview\/(\d+)(\/.*)$/);
+  if (pv) { const L = run.lanes[Number(pv[1]) - 1]; if (!L?.dir) { res.writeHead(404); return res.end(); } return serveFile(res, L.dir, pv[2]); }
+  if (p === '/') return serveFile(res, path.join(HERE, 'public'), '/index.html');
+  return serveFile(res, path.join(HERE, 'public'), p);
+});
+
+// Optional helper process that lives as long as the harness (e.g. an SSH tunnel to the model host).
+let sidecar = null;
+if (cfg.sidecar) {
+  sidecar = spawn('bash', ['-c', `exec ${cfg.sidecar}`], { stdio: ['ignore', 'inherit', 'inherit'] });
+  sidecar.on('exit', (c) => { console.log(`sidecar exited (${c}): ${cfg.sidecar}`); sidecar = null; });
+}
+
+server.listen(PORT, HOST, () => {
+  console.log(`voxel-race on http://${HOST}:${PORT}  (upstream: ${[...new Set(lanes.map((l) => l.upstream))].join(', ')})`);
+  if (args.includes('--go')) setTimeout(startRace, 1500);
+});
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopAll(); if (sidecar) sidecar.kill(); if (run.phase !== 'idle') writeResults(); process.exit(0); });
