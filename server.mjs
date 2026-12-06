@@ -11,6 +11,15 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { mockHandler } from './lib/mock.mjs';
+import {
+  LEVEL_LABELS,
+  buildCapabilities,
+  normalizeLevel,
+  toPiThinkingArg,
+  probeUpstream,
+  applyWireThinking,
+  stripImagesIfDisabled,
+} from './lib/model-caps.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -30,6 +39,8 @@ const cliModel = argVal('--model', null);
 const cliApiKey = argVal('--api-key', null);
 const cliLabel = argVal('--label', null);
 const cliCommand = argVal('--command', null);
+const cliThinking = argVal('--thinking', null);
+const cliVision = args.includes('--vision') ? true : (args.includes('--no-vision') ? false : null);
 if (cliUpstream) {
   cfg.upstream = normUpstream(cliUpstream);
   if (!cliCommand && (!cfg.command || cfg.command.includes('demo-agent.mjs'))) {
@@ -73,6 +84,45 @@ const lanes = laneCfg.map((lc, i) => {
     env: { ...(cfg.env || {}), ...(lc.env || {}) },
   };
 });
+
+let caps = buildCapabilities(cfg, lanes, null);
+const settings = {
+  thinking: normalizeLevel(cliThinking ?? cfg.thinking ?? cfg.env?.RACE_THINKING ?? cfg.env?.RACE_REASONING_EFFORT ?? 'default', caps.levels),
+  vision: cliVision != null
+    ? cliVision
+    : (typeof cfg.vision === 'boolean' ? cfg.vision : String(cfg.env?.RACE_VISION ?? 'false').toLowerCase() === 'true'),
+};
+
+function getSettingsView() {
+  return {
+    thinking: settings.thinking,
+    vision: settings.vision,
+    levels: caps.levels,
+    levelLabels: LEVEL_LABELS,
+    family: caps.family,
+    familyName: caps.familyName,
+    visionSupported: caps.visionSupported,
+    serverDetected: caps.serverDetected,
+    serverEngine: caps.serverEngine,
+    serverModelType: caps.serverModelType,
+    serverReasoningParser: caps.serverReasoningParser,
+    locked: run ? (run.phase === 'racing' || run.phase === 'countdown') : false,
+  };
+}
+
+let probeDone = false;
+async function refreshCapabilities() {
+  const first = lanes[0];
+  if (!first || first.upstream === 'mock') return false;
+  const info = await probeUpstream(first.upstream, envRef(first.apiKey));
+  if (!info || !info.probed) return false;
+  probeDone = true;
+  caps = buildCapabilities(cfg, lanes, info);
+  settings.thinking = normalizeLevel(settings.thinking, caps.levels);
+  console.log(`detected model profile: ${caps.familyName} (${caps.family}) · thinking=[${caps.levels.join(', ')}] · vision=${caps.visionSupported ?? 'optional'}`);
+  broadcast('settings', getSettingsView());
+  return true;
+}
 
 let run = null; // the current race
 function freshRun() {
@@ -312,11 +362,17 @@ function proxy(req, res, li, rest, search) {
     if (isGen && body.length) {
       try {
         const j = JSON.parse(body.toString('utf8'));
+        let mutated = false;
         if (/\/messages\/count_tokens$/.test(rest)) isGen = false;
         if (j.stream && /chat\/completions$/.test(rest) && !j.stream_options?.include_usage) {
           j.stream_options = { ...(j.stream_options || {}), include_usage: true };
-          body = Buffer.from(JSON.stringify(j));
+          mutated = true;
         }
+        if (isGen) {
+          if (applyWireThinking(j, rest, caps, settings.thinking)) mutated = true;
+          if (stripImagesIfDisabled(j, settings.vision)) mutated = true;
+        }
+        if (mutated) body = Buffer.from(JSON.stringify(j));
       } catch {}
     }
     const headers = { ...req.headers };
@@ -379,7 +435,7 @@ function prepareRun() {
     execFileSync('git', ['clone', '--quiet', '--no-hardlinks', src, d]);
     run.lanes[i].dir = d;
   });
-  fs.writeFileSync(path.join(run.dir, 'race-config.json'), JSON.stringify({ config: cfg, lanes }, null, 2));
+  fs.writeFileSync(path.join(run.dir, 'race-config.json'), JSON.stringify({ config: cfg, lanes, settings: getSettingsView() }, null, 2));
 }
 
 function fill(tpl, l, i) {
@@ -390,12 +446,23 @@ function launchLane(i) {
   const l = lanes[i], L = run.lanes[i];
   if (!l.command) { L.state = 'external'; return; }
   const prompt = fill(cfg.prompt, l, i);
+  const piThink = toPiThinkingArg(settings.thinking, caps);
+  const effectiveReasoning = (caps.family === 'none' || settings.thinking === 'off')
+    ? 'false'
+    : String(l.env.RACE_REASONING ?? cfg.env?.RACE_REASONING ?? 'true');
   const env = {
     ...process.env, ...Object.fromEntries(Object.entries(l.env).map(([k, v]) => [k, fill(String(v), l, i)])),
     RACE_LANE: String(i + 1), RACE_WORLD: l.world, RACE_NAME: l.name, RACE_MODEL: l.model,
     RACE_PROMPT: prompt, RACE_DIR: L.dir, RACE_HARNESS: HERE,
     RACE_BASE_URL: `${SELF}/lane/${i + 1}`, RACE_OPENAI_BASE_URL: `${SELF}/lane/${i + 1}/v1`,
     RACE_API_KEY: `race-lane-${i + 1}`,
+    RACE_REASONING: effectiveReasoning,
+    RACE_THINKING: piThink,
+    RACE_THINKING_LEVEL: settings.thinking,
+    RACE_THINKING_FORMAT: caps.piFormat || '',
+    RACE_THINKING_LEVEL_MAP: caps.piLevelMap ? JSON.stringify(caps.piLevelMap) : '',
+    RACE_REASONING_EFFORT: settings.thinking === 'default' ? '' : (settings.thinking === 'off' ? 'none' : (settings.thinking === 'on' ? 'high' : settings.thinking)),
+    RACE_VISION: settings.vision ? 'true' : 'false',
   };
   const log = fs.openSync(path.join(run.dir, `lane-${i + 1}.log`), 'a');
   const cmd = fill(l.command, l, i);
@@ -410,7 +477,7 @@ function finishLane(i, how = 'done') {
   if (L.done || run.phase === 'idle' || run.phase === 'countdown') return;
   L.done = true; L.finishAt = Date.now(); L.state = how;
   if (how === 'done') L.rank = run.lanes.filter((x) => x.rank).length + 1;
-  if (run.lanes.every((x) => x.done)) { run.phase = 'finished'; run.endAt = Date.now(); writeResults(); generateContactSheet(false); }
+  if (run.lanes.every((x) => x.done)) { run.phase = 'finished'; run.endAt = Date.now(); writeResults(); broadcast('settings', getSettingsView()); generateContactSheet(false); }
 }
 
 function unfinishLane(i) {
@@ -428,6 +495,9 @@ function writeResults() {
     benchmark: '8-World Voxel Art Benchmark', harness: 'voxel-race', run: run.id,
     startedAt: new Date(run.goAt).toISOString(), wallSeconds: ((run.endAt || Date.now()) - run.goAt) / 1000,
     peakAggregateTokPerSec: Math.round(run.aggPeak * 10) / 10,
+    thinking: settings.thinking,
+    thinkingFamily: caps.family,
+    vision: settings.vision,
     lanes: lanes.map((l, i) => {
       const L = run.lanes[i];
       return {
@@ -579,6 +649,7 @@ function snapshot() {
     lanes: lanes.map((l, i) => ({ world: l.world, name: l.name, model: l.model, label: l.label, ...laneView(i, now, 0), file: run.lanes[i].file, hist: run.lanes[i].hist })),
     aggHist: run.aggHist,
     sheet: sheetState,
+    settings: getSettingsView(),
   };
 }
 
@@ -627,7 +698,34 @@ const server = http.createServer((req, res) => {
     clients.add(res); req.on('close', () => clients.delete(res));
     return;
   }
+  if (p === '/api/settings' && req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, settings: getSettingsView() }));
+  }
   if (p.startsWith('/api/') && req.method === 'POST') {
+    if (p === '/api/settings') {
+      const bufs = [];
+      req.on('data', (c) => bufs.push(c));
+      req.on('end', () => {
+        if (run.phase === 'racing' || run.phase === 'countdown') {
+          res.writeHead(409, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ ok: false, error: 'cannot change settings during an active race', settings: getSettingsView() }));
+        }
+        try {
+          const j = JSON.parse(Buffer.concat(bufs).toString('utf8') || '{}');
+          if (j.thinking !== undefined) settings.thinking = normalizeLevel(j.thinking, caps.levels);
+          if (typeof j.vision === 'boolean') settings.vision = j.vision;
+        } catch {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ ok: false, error: 'invalid json' }));
+        }
+        const view = getSettingsView();
+        broadcast('settings', view);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, settings: view }));
+      });
+      return;
+    }
     const m = p.match(/^\/api\/lane\/(\d+)\/(done|undone)$/);
     if (p === '/api/start') startRace();
     else if (p === '/api/reset') resetRace();
@@ -657,6 +755,14 @@ if (cfg.sidecar) {
 
 server.listen(PORT, HOST, () => {
   console.log(`voxel-race on http://${HOST}:${PORT}  (upstream: ${[...new Set(lanes.map((l) => l.upstream))].join(', ')})`);
+  console.log(`settings: profile=${caps.familyName} thinking=${settings.thinking} [${caps.levels.join('|')}] vision=${settings.vision ? 'on' : 'off'}`);
+  // Probe upstream right away and retry briefly while an SSH sidecar binds
+  refreshCapabilities().then((ok) => {
+    if (ok) return;
+    for (const ms of [1200, 3000, 6500]) {
+      setTimeout(() => { if (!probeDone) refreshCapabilities(); }, ms);
+    }
+  });
   if (args.includes('--go')) setTimeout(startRace, 1500);
 });
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopAll(); if (sidecar) sidecar.kill(); if (run.phase !== 'idle') writeResults(); process.exit(0); });

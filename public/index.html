@@ -27,8 +27,12 @@
   .brand h1 { font-size: clamp(20px, 2.1vw, 40px); font-weight: 800; letter-spacing: -.02em; line-height: 1; }
   .brand h1 span { background: linear-gradient(90deg, #c88d22, #ec6a2c, #e63cbf, #9f86f0, #3b8ef0, #1fb5a3, #35b061); -webkit-background-clip: text; background-clip: text; color: transparent; }
   .brand .sub { margin-top: 8px; font-size: clamp(11px, .85vw, 16px); color: var(--muted); font-family: var(--mono); }
-  .brand .model { display: inline-flex; align-items: center; gap: 8px; margin-top: 10px; padding: 5px 12px; border: 1px solid var(--line2); border-radius: 999px; font: 600 clamp(11px, .8vw, 15px) var(--mono); color: var(--text); background: rgba(255,255,255,.04); }
+  .brand .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .brand .model { display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border: 1px solid var(--line2); border-radius: 999px; font: 600 clamp(11px, .8vw, 15px) var(--mono); color: var(--text); background: rgba(255,255,255,.04); }
   .brand .model i { width: 8px; height: 8px; border-radius: 50%; background: #35b061; box-shadow: 0 0 10px #35b061; }
+  .brand .pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; font: 600 clamp(10px, .72vw, 13px) var(--mono); color: var(--muted); background: rgba(255,255,255,.03); letter-spacing: .04em; }
+  .brand .pill.active { color: #d7f3ff; border-color: rgba(59,142,240,.55); background: rgba(59,142,240,.14); }
+  .brand .pill.off { color: #f5c542; border-color: rgba(245,197,66,.4); background: rgba(245,197,66,.08); }
   .gauge-wrap { position: relative; width: clamp(340px, 26vw, 520px); aspect-ratio: 2.05 / 1; }
   #gauge { position: absolute; inset: 0; width: 100%; height: 100%; }
   .gauge-read { position: absolute; left: 0; right: 0; bottom: 4%; text-align: center; pointer-events: none; }
@@ -135,10 +139,18 @@
   #sheet img { max-width: 96vw; max-height: calc(100vh - 96px); border-radius: 12px; border: 1px solid var(--line2); box-shadow: 0 24px 80px rgba(0,0,0,.7); display: none; }
   #sheet .msg { font: 600 14px var(--mono); color: var(--muted); padding: 24px; }
 
-  #ctl { position: fixed; right: 18px; bottom: 18px; z-index: 60; display: flex; gap: 8px; align-items: center; font: 12px var(--mono); color: var(--muted); background: rgba(14,16,23,.92); border: 1px solid var(--line2); border-radius: 12px; padding: 8px; }
+  #ctl { position: fixed; right: 18px; bottom: 18px; z-index: 60; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font: 12px var(--mono); color: var(--muted); background: rgba(14,16,23,.92); border: 1px solid var(--line2); border-radius: 12px; padding: 8px; backdrop-filter: blur(8px); }
   #ctl button { font: 700 12px var(--mono); color: var(--text); background: rgba(255,255,255,.06); border: 1px solid var(--line2); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
   #ctl button.primary { background: #3b8ef0; border-color: #3b8ef0; color: #fff; }
-  #ctl button:hover { filter: brightness(1.15); }
+  #ctl button.on { background: rgba(31,181,163,.2); border-color: rgba(31,181,163,.7); color: #bff7ef; }
+  #ctl button:disabled { opacity: .45; cursor: not-allowed; }
+  #ctl button:not(:disabled):hover { filter: brightness(1.15); }
+  #ctl .ctl-grp { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--line2); border-radius: 8px; background: rgba(255,255,255,.06); color: var(--text); font: 700 12px var(--mono); }
+  #ctl .ctl-grp.active { border-color: rgba(59,142,240,.65); background: rgba(59,142,240,.16); }
+  #ctl .ctl-grp.disabled { opacity: .45; cursor: not-allowed; }
+  #ctl .ctl-grp select { appearance: none; -webkit-appearance: none; background: transparent; border: 0; color: inherit; font: 700 12px var(--mono); cursor: pointer; outline: none; padding-right: 2px; }
+  #ctl .ctl-grp select option { background: #0e1017; color: #f2f4f8; }
+  #ctl .ctl-grp .hk { opacity: .6; font-weight: 600; }
   body.rec #ctl { display: none; }
   body.racing #ctl { opacity: .35; transition: opacity .3s; }
   body.racing #ctl:hover { opacity: 1; }
@@ -150,7 +162,11 @@
   <div class="brand">
     <h1 id="title"><span>8-World</span> Voxel Benchmark</h1>
     <div class="sub" id="subtitle"></div>
-    <div class="model"><i></i><span id="model">—</span></div>
+    <div class="badges">
+      <div class="model"><i></i><span id="model">—</span></div>
+      <div class="pill" id="badge-think" title="Model thinking level">THINK: AUTO</div>
+      <div class="pill" id="badge-vision" title="Optional image / preview inspection">IMG: OFF</div>
+    </div>
   </div>
   <div class="gauge-wrap">
     <canvas id="gauge"></canvas>
@@ -196,6 +212,8 @@
   <button id="b-board">RESULTS <span style="opacity:.6">L</span></button>
   <button id="b-sheet">SHEET <span style="opacity:.6">C</span></button>
   <button id="b-preview">3D: ON <span style="opacity:.6">P</span></button>
+  <label class="ctl-grp" id="ctl-think" title="Thinking level (T to cycle)"><span>THINK:</span><select id="sel-think" aria-label="Thinking level"></select><span class="hk">T</span></label>
+  <button id="b-vision" title="Allow agents to inspect preview.png with vision (V)">IMG: OFF <span style="opacity:.6">V</span></button>
   <span>1–8 done · H hide</span>
 </div>
 
@@ -469,7 +487,10 @@ function showBoard() {
   const rows = L.map((x, i) => ({ i, d: x.data })).sort((a, b) => (a.d.rank || 99) - (b.d.rank || 99) || (a.d.finishAt || 9e15) - (b.d.finishAt || 9e15));
   $('bt').textContent = fmtTime((S.phase === 'finished' ? S.endAt : now) - S.goAt);
   const tot = L.reduce((a, x) => a + (x.data.tokens || 0), 0);
-  $('bm').textContent = `${S.lanes[0].label || S.lanes[0].model} · ${fmtInt(tot)} output tokens · peak ${fmtInt(S.aggPeak)} tok/s across 8 agents`;
+  const st = S.settings || {};
+  const tLbl = (st.levelLabels && st.levelLabels[st.thinking]) || String(st.thinking || 'auto').toUpperCase();
+  const modeTag = `think: ${tLbl.toLowerCase()} · img: ${st.vision ? 'on' : 'off'}`;
+  $('bm').textContent = `${S.lanes[0].label || S.lanes[0].model} · ${modeTag} · ${fmtInt(tot)} output tokens · peak ${fmtInt(S.aggPeak)} tok/s across 8 agents`;
   $('bb').innerHTML = rows.map(({ i, d }) => `<tr class="r${d.rank}"><td>${d.rank ? ord(d.rank) : 'DNF'}</td><td><span class="sw" style="background:${COLORS[i]}"></span>${esc(S.lanes[i].name)}</td><td>${d.finishAt ? fmtTime(d.finishAt - S.goAt) : '—'}</td><td>${fmtInt(d.tokens || 0)}</td><td>${d.avg ? d.avg.toFixed(1) : '—'}</td><td>${Math.round(d.peak || 0)}</td><td>${L[i].file ? (L[i].file.size / 1024).toFixed(1) + ' KB' : '—'}</td></tr>`).join('');
   $('board').style.display = 'grid';
 }
@@ -520,7 +541,77 @@ function openSheet(force = false) {
 function closeSheet() { $('sheet').style.display = 'none'; }
 
 // ------------------------------------------------ wiring
-const post = (p) => fetch(p, { method: 'POST' });
+const post = (p, body) => fetch(p, body !== undefined
+  ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+  : { method: 'POST' });
+
+let settingsState = null;
+function levelLabel(st, lv) {
+  return (st?.levelLabels && st.levelLabels[lv]) || String(lv || 'auto').toUpperCase();
+}
+function renderSettings(st) {
+  if (!st) return;
+  settingsState = st;
+  if (S) S.settings = st;
+  const levels = Array.isArray(st.levels) && st.levels.length ? st.levels : ['off'];
+  const nonReasoning = st.family === 'none' || (levels.length === 1 && levels[0] === 'off');
+  const sel = $('sel-think');
+  const grp = $('ctl-think');
+  const curKey = levels.join(',');
+  if (sel.dataset.levels !== curKey) {
+    sel.dataset.levels = curKey;
+    sel.innerHTML = nonReasoning
+      ? '<option value="off">N/A</option>'
+      : levels.map((lv) => `<option value="${esc(lv)}">${esc(levelLabel(st, lv))}</option>`).join('');
+  }
+  sel.value = nonReasoning ? 'off' : st.thinking;
+  const thinkDisabled = !!st.locked || nonReasoning || levels.length <= 1;
+  sel.disabled = thinkDisabled;
+  grp.classList.toggle('disabled', thinkDisabled);
+  grp.classList.toggle('active', !nonReasoning && st.thinking !== 'default');
+  const detectedTag = st.serverDetected ? `detected via ${st.serverEngine || 'upstream'}` : 'inferred from config';
+  const lvlNames = levels.map((lv) => levelLabel(st, lv)).join(', ');
+  const thinkTip = nonReasoning
+    ? `${st.familyName || 'Model'} (${detectedTag}) does not expose thinking levels`
+    : `${st.familyName || 'Model'} (${detectedTag}) · supported: ${lvlNames}${st.locked ? ' · locked while racing' : ' · press T to cycle'}`;
+  grp.title = thinkTip;
+
+  const bt = $('badge-think');
+  bt.textContent = nonReasoning ? 'THINK: N/A' : `THINK: ${levelLabel(st, st.thinking)}`;
+  bt.className = 'pill' + (!nonReasoning && st.thinking === 'off' ? ' off' : (!nonReasoning && st.thinking !== 'default' ? ' active' : ''));
+  bt.title = thinkTip;
+
+  const bv = $('b-vision');
+  const vOn = !!st.vision;
+  bv.innerHTML = `IMG: ${vOn ? 'ON' : 'OFF'} <span style="opacity:.6">V</span>`;
+  bv.classList.toggle('on', vOn);
+  bv.disabled = !!st.locked;
+  const vSup = st.visionSupported === true ? 'supported by model' : st.visionSupported === false ? 'model reports no vision support' : 'optional';
+  const vTip = `Image / preview.png inspection (${vSup})${st.locked ? ' · locked while racing' : ' · press V to toggle'}`;
+  bv.title = vTip;
+
+  const bvBadge = $('badge-vision');
+  bvBadge.textContent = `IMG: ${vOn ? 'ON' : 'OFF'}`;
+  bvBadge.className = 'pill' + (vOn ? ' active' : '');
+  bvBadge.title = vTip;
+}
+function saveSettings(patch) {
+  if (settingsState?.locked) return;
+  post('/api/settings', patch).then((r) => r.json()).then((d) => d.settings && renderSettings(d.settings)).catch(() => {});
+}
+function cycleThinking() {
+  if (!settingsState || settingsState.locked) return;
+  const levels = settingsState.levels || [];
+  if (levels.length <= 1 || settingsState.family === 'none') return;
+  const idx = levels.indexOf(settingsState.thinking);
+  saveSettings({ thinking: levels[(idx + 1) % levels.length] });
+}
+function toggleVision() {
+  if (!settingsState || settingsState.locked) return;
+  saveSettings({ vision: !settingsState.vision });
+}
+$('sel-think').onchange = (e) => saveSettings({ thinking: e.target.value });
+$('b-vision').onclick = toggleVision;
 $('b-start').onclick = () => post('/api/start');
 $('b-reset').onclick = () => post('/api/reset');
 $('b-board').onclick = () => $('board').style.display === 'grid' ? hideBoard() : showBoard();
@@ -543,13 +634,15 @@ $('insp-close').onclick = closeInspect;
 $('sheet').onclick = (e) => { if (e.target === $('sheet')) closeSheet(); };
 $('board').onclick = (e) => { if (e.target === $('board')) hideBoard(); };
 addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
   if (e.key === 'Escape') { closeInspect(); closeSheet(); hideBoard(); return; }
   if (e.code === 'Space') { e.preventDefault(); post('/api/start'); }
   else if (e.key === 'r' || e.key === 'R') post('/api/reset');
   else if (e.key === 'l' || e.key === 'L') $('board').style.display === 'grid' ? hideBoard() : showBoard();
   else if (e.key === 'c' || e.key === 'C') $('sheet').style.display === 'flex' ? closeSheet() : openSheet(false);
   else if (e.key === 'p' || e.key === 'P') togglePreview();
+  else if (e.key === 't' || e.key === 'T') cycleThinking();
+  else if (e.key === 'v' || e.key === 'V') toggleVision();
   else if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('rec');
   else if (e.key >= '1' && e.key <= '8') { const i = +e.key - 1; post(`/api/lane/${i + 1}/${L[i]?.data.done ? 'undone' : 'done'}`); }
 });
@@ -564,7 +657,9 @@ function connect() {
     document.title = S.title + ' · live';
     x0hist = 0; gaugeMax = 100; buildLanes(S); hideBoard();
     if (S.sheet) updateSheetUI(S.sheet);
+    if (S.settings) renderSettings(S.settings);
   });
+  es.addEventListener('settings', (e) => renderSettings(JSON.parse(e.data)));
   es.addEventListener('sheet', (e) => updateSheetUI(JSON.parse(e.data)));
   es.addEventListener('tick', (e) => S && onTick(JSON.parse(e.data)));
   es.addEventListener('file', (e) => S && onFile(JSON.parse(e.data)));

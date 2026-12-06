@@ -36,6 +36,8 @@ The dashboard opens at `http://127.0.0.1:7090`.
 - **`L`** — toggle the results leaderboard
 - **`C`** — view / download / regenerate the **2560×1440 4×2 `contact-sheet.png`**
 - **`1`–`8`** — manually toggle a lane done/undone
+- **`T`** — cycle the model-compatible thinking level (when idle/finished)
+- **`V`** — toggle optional image / `preview.png` vision inspection ON/OFF (when idle/finished)
 - **`H`** — hide/show controls (or append `?rec` to the URL for clean screen recording)
 
 The layout is designed for 1920×1080 recording and scales to other resolutions.
@@ -52,6 +54,8 @@ The layout is designed for 1920×1080 recording and scales to other resolutions.
 | `--no-tools` | Disable tool calling and extract a fenced HTML document from the model's text response |
 | `--port PORT` | Dashboard port (default `7090`) |
 | `--host HOST` | Bind address (default `127.0.0.1`) |
+| `--thinking LVL` | Initial thinking level (`default`/`auto`, `off`, `on`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — auto-clamped to levels supported by the model) |
+| `--vision` / `--no-vision` | Enable or disable optional image / `preview.png` vision inspection (default: off) |
 | `--go` | Start the countdown automatically on launch |
 
 ## How Metering Works

@@ -19,7 +19,9 @@ const maxTurns = Number(process.env.RACE_MAX_TURNS || 12);
 const maxTokens = process.env.RACE_MAX_TOKENS ? Number(process.env.RACE_MAX_TOKENS) : undefined;
 const temperature = process.env.RACE_TEMPERATURE != null && process.env.RACE_TEMPERATURE !== '' ? Number(process.env.RACE_TEMPERATURE) : undefined;
 const reasoningEffort = process.env.RACE_REASONING_EFFORT || '';
+const visionEnabled = process.env.RACE_VISION === '1' || String(process.env.RACE_VISION || '').toLowerCase() === 'true';
 const noTools = process.env.RACE_NO_TOOLS === '1' || process.env.RACE_NO_TOOLS === 'true';
+const IMG_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 
 if (!base) {
   console.error('RACE_OPENAI_BASE_URL is required');
@@ -204,14 +206,28 @@ async function turn() {
     return false;
   }
 
+  const pendingImages = [];
   for (const c of validCalls) {
     let result = 'ok';
     try {
       const a = JSON.parse(c.args || '{}');
       if (c.name === 'read') {
         const f = safePath(a.path);
-        result = fs.readFileSync(f, 'utf8');
-        console.log(`read ${a.path} (${result.length} bytes)`);
+        const ext = path.extname(f).toLowerCase();
+        if (IMG_MIME[ext]) {
+          if (visionEnabled) {
+            const b64 = fs.readFileSync(f).toString('base64');
+            pendingImages.push({ rel: a.path, mime: IMG_MIME[ext], b64 });
+            result = `loaded image ${a.path} (attached in the following user message)`;
+            console.log(`read image ${a.path} (${Math.round(b64.length * 0.75)} bytes)`);
+          } else {
+            result = `image ${a.path} skipped (vision toggle is OFF in voxel-race)`;
+            console.log(`read image ${a.path} skipped (vision OFF)`);
+          }
+        } else {
+          result = fs.readFileSync(f, 'utf8');
+          console.log(`read ${a.path} (${result.length} bytes)`);
+        }
       } else if (c.name === 'write') {
         const f = safePath(a.path);
         fs.mkdirSync(path.dirname(f), { recursive: true });
@@ -240,6 +256,13 @@ async function turn() {
       console.log(`${c.name}: ${result}`);
     }
     messages.push({ role: 'tool', tool_call_id: c.id, content: result });
+  }
+  if (pendingImages.length) {
+    const parts = [{ type: 'text', text: `Attached preview image(s): ${pendingImages.map((im) => im.rel).join(', ')}` }];
+    for (const im of pendingImages) {
+      parts.push({ type: 'image_url', image_url: { url: `data:${im.mime};base64,${im.b64}` } });
+    }
+    messages.push({ role: 'user', content: parts });
   }
   return true;
 }
