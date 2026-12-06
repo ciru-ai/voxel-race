@@ -6,23 +6,36 @@
   "benchmarkDir": "bench",
   "runsDir": "runs",
   "countdown": 3,
-
   "upstream": "http://127.0.0.1:8000",
   "apiKey": "$OPENAI_API_KEY",
   "model": "main",
   "label": "OpenAI-Compatible Endpoint",
   "command": "node \"$RACE_HARNESS/agents/openai-agent.mjs\"",
-
-  "prompt": "Read AGENTS.md. You are lane {lane} of a parallel speedrun where eight agents each build one world at the same time. Do Phase 1 for the `{world}` folder only: read `{world}/prompt.md` and create `{world}/index.html` as a single self-contained HTML file. Do NOT launch a browser, take screenshots, or record videos (the live race harness renders your HTML automatically). Skip the other seven folders, the contact sheet, and the stats file. Do not modify any prompt.md or the root index.html. Stop immediately once `{world}/index.html` is written.",
-
+  "prompt": "Read AGENTS.md. You are lane {lane} of a parallel speedrun where eight agents each build one world at the same time. Do Phase 1 for the `{world}` folder only: read `{world}/prompt.md` and create `{world}/index.html` as a single self-contained HTML file. Then verify it ONCE by running `node \"$RACE_HARNESS/lib/check-scene.mjs\" {world}/index.html` (it starts a temporary local server, checks for runtime/console errors, and saves `{world}/preview.png`). You may inspect `{world}/preview.png` with `read` to verify framing and fix any runtime or camera issues, then re-run `check-scene.mjs` until it prints `OK`. Do NOT launch raw chromium/playwright commands or `python3 -m http.server`, and do NOT record videos. Skip the other seven folders, the contact sheet, and the stats file. Do not modify any prompt.md or the root index.html. Stop once `{world}/index.html` passes `check-scene.mjs`.",
   "lanes": [
-    { "world": "medieval-castle" },
-    { "world": "mediterranean-harbor" },
-    { "world": "floating-sky-island" },
-    { "world": "pirate-cove" },
-    { "world": "jungle-temple" },
-    { "world": "treehouse-village" },
-    { "world": "cyberpunk-alley" },
-    { "world": "alpine-village" }
+    {
+      "world": "medieval-castle"
+    },
+    {
+      "world": "mediterranean-harbor"
+    },
+    {
+      "world": "floating-sky-island"
+    },
+    {
+      "world": "pirate-cove"
+    },
+    {
+      "world": "jungle-temple"
+    },
+    {
+      "world": "treehouse-village"
+    },
+    {
+      "world": "cyberpunk-alley"
+    },
+    {
+      "world": "alpine-village"
+    }
   ]
 }
