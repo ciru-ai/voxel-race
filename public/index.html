@@ -52,8 +52,8 @@
 
   /* ------------------------------------------------ grid */
   main { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); grid-template-rows: repeat(2, minmax(0,1fr)); gap: 12px; padding: 12px 28px 22px; min-height: 0; }
-  .lane { --c: #888; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto auto; min-height: 0; min-width: 0; border-radius: 14px; background: var(--panel); border: 1px solid var(--line); overflow: hidden; transition: border-color .4s, box-shadow .4s; }
-  .lane.live { border-color: color-mix(in srgb, var(--c) 55%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--c) 25%, transparent), 0 0 calc(var(--glow, 0) * 34px) color-mix(in srgb, var(--c) 40%, transparent); }
+  .lane { --c: #888; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto auto; min-height: 0; min-width: 0; border-radius: 14px; background: var(--panel); border: 1px solid var(--line); overflow: hidden; contain: layout paint; transition: border-color .3s; }
+  .lane.live { border-color: color-mix(in srgb, var(--c) 65%, transparent); }
   .lane.done { border-color: var(--c); }
   .lane .top { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); background: linear-gradient(90deg, color-mix(in srgb, var(--c) 16%, transparent), transparent 70%); }
   .lane .num { font: 800 13px var(--mono); color: var(--bg); background: var(--c); border-radius: 6px; padding: 2px 6px; }
@@ -67,7 +67,7 @@
   .lane .state.bad { color: #ff6b6b; border-color: #ff6b6b55; }
   @keyframes pulse { 50% { opacity: .35; } }
 
-  .stage { position: relative; min-height: 0; overflow: hidden; background: #05060a; }
+  .stage { position: relative; min-height: 0; overflow: hidden; background: #05060a; contain: strict; }
   .stage .frames { position: absolute; inset: 0; }
   .stage iframe { position: absolute; left: 50%; top: 50%; width: 640px; height: 360px; border: 0; transform-origin: 50% 50%; pointer-events: none; background: #000; transition: opacity .6s; }
   .stage iframe.loading { opacity: 0; }
@@ -174,7 +174,8 @@
   <button id="b-reset">RESET <span style="opacity:.6">R</span></button>
   <button id="b-board">RESULTS <span style="opacity:.6">L</span></button>
   <button id="b-sheet">SHEET <span style="opacity:.6">C</span></button>
-  <span>1–8 mark done · H hide</span>
+  <button id="b-preview">3D: ON <span style="opacity:.6">P</span></button>
+  <span>1–8 done · H hide</span>
 </div>
 
 <script>
@@ -193,7 +194,8 @@ const ord = (n) => n + (['th', 'st', 'nd', 'rd'][(n % 100 - 20) % 10] || ['th', 
 
 if (new URLSearchParams(location.search).has('rec')) document.body.classList.add('rec');
 
-let S = null, offset = 0, agg = 0, aggShown = 0, gaugeMax = 100, lastTick = null, boardShownFor = null;
+let S = null, offset = 0, agg = 0, aggShown = 0, gaugeMax = 100, lastTick = null, boardShownFor = null, livePreview = true;
+const MONO_FONT = getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'ui-monospace, monospace';
 const L = []; // per-lane client state
 
 function buildLanes(snap) {
@@ -234,7 +236,7 @@ function onFile(f) {
   x.file = f;
   x.stage.classList.add('has-file');
   x.info.textContent = `${f.world || S.lanes[f.lane].world}/index.html · ${(f.size / 1024).toFixed(1)} KB · ${fmtInt(f.lines)} lines`;
-  if (!f.complete) return;
+  if (!f.complete || !livePreview) return;
   const wait = Math.max(0, x.lastLoad + 3500 - Date.now());
   clearTimeout(x.pendingLoad);
   x.pendingLoad = setTimeout(() => loadFrame(f.lane), wait + 300);
@@ -268,11 +270,13 @@ function onTick(t) {
 let x0hist = 0;
 
 function trimSegs(x) {
-  let total = 0; for (let k = x.segs.length - 1; k >= 0; k--) { total += x.segs[k].t.length; if (total > 5000) { x.segs.splice(0, k); const cut = total - 5000; x.segs[0].t = x.segs[0].t.slice(cut); break; } }
+  let total = 0; for (let k = x.segs.length - 1; k >= 0; k--) { total += x.segs[k].t.length; if (total > 1500) { x.segs.splice(0, k); const cut = total - 1500; x.segs[0].t = x.segs[0].t.slice(cut); break; } }
 }
 
 function renderCode(x) {
-  if (!x.dirty) return; x.dirty = false;
+  if (!x.dirty) return;
+  if (x.stage.classList.contains('has-preview') && x.stage.classList.contains('quiet')) { x.dirty = false; return; }
+  x.dirty = false;
   x.empty.style.display = 'none';
   let html = '';
   for (const s of x.segs) html += `<span class="${s.k}">${esc(s.t)}</span>`;
@@ -301,21 +305,23 @@ function drawGauge() {
     const a = a0 + span * k / 40, major = k % 10 === 0, r1 = R + lw * .9, r2 = r1 + (major ? lw * .75 : lw * .35);
     g.strokeStyle = major ? 'rgba(255,255,255,.55)' : 'rgba(255,255,255,.18)'; g.lineWidth = major ? 2 : 1;
     g.beginPath(); g.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1); g.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2); g.stroke();
-    if (major) { g.fillStyle = 'rgba(255,255,255,.55)'; g.font = `600 ${Math.max(10, R * .075)}px ${getComputedStyle(document.body).getPropertyValue('--mono')}`; g.textAlign = 'center'; g.textBaseline = 'middle'; const rt = r2 + R * .13; g.fillText(fmtK(gaugeMax * k / 40), cx + Math.cos(a) * rt, cy + Math.sin(a) * rt); }
+    if (major) { g.fillStyle = 'rgba(255,255,255,.55)'; g.font = `600 ${Math.max(10, R * .075)}px ${MONO_FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; const rt = r2 + R * .13; g.fillText(fmtK(gaugeMax * k / 40), cx + Math.cos(a) * rt, cy + Math.sin(a) * rt); }
   }
   // track
   g.lineCap = 'round'; g.lineWidth = lw; g.strokeStyle = 'rgba(255,255,255,.07)';
   g.beginPath(); g.arc(cx, cy, R, a0, a1); g.stroke();
-  // stacked lane segments
+  // stacked lane segments (no software shadowBlur — crisp layered stroke)
   let acc = 0; const gap = 2 / R;
   L.forEach((x, i) => {
     const v = x.rateShown; if (v <= 0.05) return;
     const s = a0 + span * Math.min(1, acc / gaugeMax), e = a0 + span * Math.min(1, (acc + v) / gaugeMax); acc += v;
     if (e - s <= gap) return;
-    g.lineCap = 'butt'; g.strokeStyle = COLORS[i]; g.shadowColor = COLORS[i]; g.shadowBlur = 18;
+    g.lineCap = 'butt'; g.strokeStyle = COLORS[i];
+    g.globalAlpha = .22; g.lineWidth = lw * 1.45;
+    g.beginPath(); g.arc(cx, cy, R, s + gap / 2, e - gap / 2); g.stroke();
+    g.globalAlpha = 1; g.lineWidth = lw;
     g.beginPath(); g.arc(cx, cy, R, s + gap / 2, e - gap / 2); g.stroke();
   });
-  g.shadowBlur = 0;
   // peak marker
   if (S.aggPeak > 0) {
     const a = a0 + span * Math.min(1, S.aggPeak / gaugeMax);
@@ -367,11 +373,17 @@ function drawSpark(x, i) {
   s.beginPath(); hs.forEach((v, k) => k ? s.lineTo(X(k), Y(v)) : s.moveTo(X(k), Y(v))); s.strokeStyle = COLORS[i]; s.lineWidth = 2; s.lineJoin = 'round'; s.stroke();
 }
 
-// ------------------------------------------------ frame loop
-let lastCode = 0, lastSpark = 0;
+// ------------------------------------------------ frame loop (30fps cap, time-based EMA, diffed DOM)
+let lastFrame = 0, lastCode = 0, lastSpark = 0;
+let prevAggTxt = '', prevPeakTxt = '', prevTotTxt = '', prevFinTxt = '', prevClockTxt = '';
 function frame(ts) {
   requestAnimationFrame(frame);
   if (!S) return;
+  const dt = lastFrame ? ts - lastFrame : 33;
+  if (dt < 32) return; // cap at ~30fps to keep browser CPU minimal
+  lastFrame = ts;
+  const alphaAgg = 1 - Math.exp(-dt / 140);
+  const alphaLane = 1 - Math.exp(-dt / 160);
   const now = Date.now() + offset;
   // countdown
   document.body.classList.toggle('racing', S.phase === 'racing' || S.phase === 'countdown');
@@ -383,39 +395,47 @@ function frame(ts) {
   } else if (S.phase === 'racing' && now - S.goAt < 900) { const b = cd.querySelector('b'); cd.style.display = 'grid'; if (b.textContent !== 'GO!') { b.textContent = 'GO!'; b.className = 'go'; } }
   else cd.style.display = 'none';
 
-  // global numbers
-  aggShown += (agg - aggShown) * .12;
-  $('aggv').textContent = fmtInt(aggShown);
-  $('peak').innerHTML = fmtInt(S.aggPeak || 0) + '<small> t/s</small>';
+  // global numbers (only touch DOM on change)
+  aggShown += (agg - aggShown) * alphaAgg;
+  const aggTxt = fmtInt(aggShown); if (aggTxt !== prevAggTxt) { prevAggTxt = aggTxt; $('aggv').textContent = aggTxt; }
+  const peakTxt = fmtInt(S.aggPeak || 0); if (peakTxt !== prevPeakTxt) { prevPeakTxt = peakTxt; $('peak').innerHTML = peakTxt + '<small> t/s</small>'; }
   let tot = 0, fin = 0;
   const started = S.phase === 'racing' || S.phase === 'finished';
   const elapsed = started ? ((S.phase === 'finished' ? S.endAt : now) - S.goAt) : 0;
-  $('clock').textContent = fmtTime(elapsed); $('clock').classList.toggle('stopped', S.phase === 'finished');
-  const doCode = ts - lastCode > 110; if (doCode) lastCode = ts;
-  const doSpark = ts - lastSpark > 250; if (doSpark) lastSpark = ts;
+  const clockTxt = fmtTime(elapsed); if (clockTxt !== prevClockTxt) { prevClockTxt = clockTxt; $('clock').textContent = clockTxt; }
+  $('clock').classList.toggle('stopped', S.phase === 'finished');
+  const doCode = ts - lastCode > 240; if (doCode) lastCode = ts;
+  const doSpark = ts - lastSpark > 400; if (doSpark) lastSpark = ts;
   L.forEach((x, i) => {
     const d = x.data; tot += d.tokens || 0; if (d.done) fin++;
-    x.rateShown += ((d.done ? 0 : d.rate || 0) - x.rateShown) * .15;
+    x.rateShown += ((d.done ? 0 : d.rate || 0) - x.rateShown) * alphaLane;
     const r = x.rateShown, ip = Math.floor(r), fp = Math.floor((r - ip) * 10);
-    x.rate.innerHTML = `${ip}<small>.${fp}</small>`;
-    x.tok.textContent = fmtInt(d.tokens || 0);
-    x.avg.textContent = d.avg ? `avg ${d.avg.toFixed(1)} t/s · peak ${Math.round(d.peak)}` : (d.requests ? `${d.requests} request${d.requests > 1 ? 's' : ''}` : 'avg —');
+    const rateKey = `${ip}.${fp}`;
+    if (x._rateKey !== rateKey) { x._rateKey = rateKey; x.rate.innerHTML = `${ip}<small>.${fp}</small>`; }
+    const tokTxt = fmtInt(d.tokens || 0);
+    if (x._tokTxt !== tokTxt) { x._tokTxt = tokTxt; x.tok.textContent = tokTxt; }
+    const avgTxt = d.avg ? `avg ${d.avg.toFixed(1)} t/s · peak ${Math.round(d.peak)}` : (d.requests ? `${d.requests} request${d.requests > 1 ? 's' : ''}` : 'avg —');
+    if (x._avgTxt !== avgTxt) { x._avgTxt = avgTxt; x.avg.textContent = avgTxt; }
     const lt = d.done ? d.finishAt - S.goAt : elapsed;
-    x.time.textContent = fmtTime(lt);
+    const ltTxt = fmtTime(lt);
+    if (x._ltTxt !== ltTxt) { x._ltTxt = ltTxt; x.time.textContent = ltTxt; }
     const live = started && !d.done;
     x.el.classList.toggle('live', live && LIVE.has(d.state)); x.el.classList.toggle('done', !!d.done);
-    x.el.style.setProperty('--glow', Math.min(1, r / Math.max(20, (S.aggPeak || 1) / 4)).toFixed(2));
     const label = d.state === 'failed' ? `EXITED ${d.exitCode ?? ''}`.trim() : d.state === 'writing' && d.tool ? `WRITING ▸ ${d.tool}` : (STATES[d.state] || d.state.toUpperCase());
     if (x.st.textContent !== label) x.st.textContent = label;
-    x.stateEl.className = 'state' + (d.done ? (d.state === 'failed' ? ' bad' : ' fin') : LIVE.has(d.state) && started ? ' on' : '');
+    const stCls = 'state' + (d.done ? (d.state === 'failed' ? ' bad' : ' fin') : LIVE.has(d.state) && started ? ' on' : '');
+    if (x.stateEl.className !== stCls) x.stateEl.className = stCls;
     x.stage.classList.toggle('quiet', !(d.state === 'writing' || d.state === 'thinking' || d.state === 'talking') || d.done);
-    if (d.done && d.rank) { x.medal.className = 'medal r' + d.rank; x.medal.querySelector('b').textContent = d.rank; x.medal.querySelector('span').textContent = `${ord(d.rank).toUpperCase()} · ${fmtTime(d.finishAt - S.goAt)}`; }
-    else if (d.done) { x.medal.className = 'medal'; x.medal.querySelector('b').textContent = '–'; x.medal.querySelector('span').textContent = d.state === 'failed' ? 'DNF' : fmtTime(d.finishAt - S.goAt); }
+    if (d.done && !x._medalDone) {
+      x._medalDone = true;
+      if (d.rank) { x.medal.className = 'medal r' + d.rank; x.medal.querySelector('b').textContent = d.rank; x.medal.querySelector('span').textContent = `${ord(d.rank).toUpperCase()} · ${fmtTime(d.finishAt - S.goAt)}`; }
+      else { x.medal.className = 'medal'; x.medal.querySelector('b').textContent = '–'; x.medal.querySelector('span').textContent = d.state === 'failed' ? 'DNF' : fmtTime(d.finishAt - S.goAt); }
+    } else if (!d.done) { x._medalDone = false; }
     if (doCode) renderCode(x);
     if (doSpark) drawSpark(x, i);
   });
-  $('tot').textContent = fmtK(tot);
-  $('fin').innerHTML = fin + '<small>/8</small>';
+  const totTxt = fmtK(tot); if (totTxt !== prevTotTxt) { prevTotTxt = totTxt; $('tot').textContent = totTxt; }
+  const finTxt = String(fin); if (finTxt !== prevFinTxt) { prevFinTxt = finTxt; $('fin').innerHTML = finTxt + '<small>/8</small>'; }
   drawGauge();
   if (doSpark) drawStrip();
   if (S.phase === 'finished' && boardShownFor !== S.goAt && now - S.endAt > 2500) { boardShownFor = S.goAt; showBoard(); }
@@ -468,7 +488,17 @@ const post = (p) => fetch(p, { method: 'POST' });
 $('b-start').onclick = () => post('/api/start');
 $('b-reset').onclick = () => post('/api/reset');
 $('b-board').onclick = () => $('board').style.display === 'grid' ? hideBoard() : showBoard();
+function togglePreview() {
+  livePreview = !livePreview;
+  $('b-preview').innerHTML = `3D: ${livePreview ? 'ON' : 'OFF'} <span style="opacity:.6">P</span>`;
+  if (!livePreview) {
+    for (const x of L) { for (const o of [...x.frames.children]) { o.src = 'about:blank'; o.remove(); } x.stage.classList.remove('has-preview'); }
+  } else {
+    L.forEach((x, i) => { if (x.file?.complete) loadFrame(i); });
+  }
+}
 $('b-sheet').onclick = () => $('sheet').style.display === 'flex' ? closeSheet() : openSheet(false);
+$('b-preview').onclick = togglePreview;
 $('b-board-sheet').onclick = (e) => { e.stopPropagation(); openSheet(false); };
 $('b-board-close').onclick = (e) => { e.stopPropagation(); hideBoard(); };
 $('b-sheet-regen').onclick = (e) => { e.stopPropagation(); openSheet(true); };
@@ -482,6 +512,7 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'r' || e.key === 'R') post('/api/reset');
   else if (e.key === 'l' || e.key === 'L') $('board').style.display === 'grid' ? hideBoard() : showBoard();
   else if (e.key === 'c' || e.key === 'C') $('sheet').style.display === 'flex' ? closeSheet() : openSheet(false);
+  else if (e.key === 'p' || e.key === 'P') togglePreview();
   else if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('rec');
   else if (e.key >= '1' && e.key <= '8') { const i = +e.key - 1; post(`/api/lane/${i + 1}/${L[i]?.data.done ? 'undone' : 'done'}`); }
 });

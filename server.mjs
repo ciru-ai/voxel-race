@@ -141,15 +141,48 @@ function makeUnescaper() {
 
 function newMeter(li) {
   const L = run.lanes[li];
-  const r = { li, est: 0, live: 0, exact: null, prompt: null, firstAt: 0, lastAt: 0, unesc: makeUnescaper(), startAt: Date.now() };
+  const r = { li, est: 0, live: 0, exact: null, prompt: null, firstAt: 0, lastAt: 0, unesc: makeUnescaper(), startAt: Date.now(), repTok: '', repCount: 0, onAbort: null, aborted: false };
   L.inflight.add(r); L.requests++;
   if (!L.done) L.state = 'prefill';
   return r;
 }
 
-function emit(r, kind, text) {
+const TAIL_CAP = 480;
+function pushTail(L, kind, text) {
   if (!text) return;
+  const last = L.tail[L.tail.length - 1];
+  if (last && last.k === kind) {
+    last.t += text;
+    if (last.t.length > TAIL_CAP) last.t = last.t.slice(-TAIL_CAP);
+  } else {
+    L.tail.push({ k: kind, t: text.length > TAIL_CAP ? text.slice(-TAIL_CAP) : text });
+  }
+  while (L.tail.length > 6) L.tail.shift();
+}
+
+function emit(r, kind, text) {
+  if (!text || r.aborted) return;
   const L = run.lanes[r.li];
+  // Runaway repetition / reserved-token loop guard (e.g. <|reserved_token_...|> x 80)
+  if (text.length <= 48 && text.trim()) {
+    if (text === r.repTok) {
+      r.repCount++;
+      if (r.repCount >= 80 && r.onAbort) {
+        r.aborted = true;
+        const msg = `\n[loop-guard] aborted runaway repetition (${r.repCount}x ${JSON.stringify(text.slice(0, 32))})\n`;
+        pushTail(L, 'call', msg);
+        if (run.dir) fs.appendFile(path.join(run.dir, `lane-${r.li + 1}.log`), msg, () => {});
+        r.onAbort();
+        return;
+      }
+    } else {
+      r.repTok = text;
+      r.repCount = 1;
+    }
+  } else {
+    r.repTok = '';
+    r.repCount = 0;
+  }
   const now = Date.now();
   const prev = r.lastAt;
   if (!r.firstAt) r.firstAt = now;
@@ -172,8 +205,7 @@ function emit(r, kind, text) {
     fs.appendFile(path.join(run.dir, 'bursts.log'), `${new Date(now).toISOString()} lane ${r.li + 1} ${kind} chars=${text.length} est=${Math.round(est)} silentMs=${prev ? now - prev : 'first'} stream=${r.sse} ${JSON.stringify(text.slice(0, 80))}\n`, () => {});
   }
   const shown = kind === 'tool' ? r.unesc(text) : text;
-  const last = L.tail[L.tail.length - 1];
-  if (last && last.k === kind) last.t += shown; else L.tail.push({ k: kind, t: shown });
+  pushTail(L, kind, shown);
 }
 
 function endMeter(r) {
@@ -302,10 +334,13 @@ function proxy(req, res, li, rest, search) {
       const h2 = { ...ur.headers }; delete h2['content-length']; delete h2.connection; delete h2['transfer-encoding'];
       res.writeHead(ur.statusCode, h2);
       const sse = /event-stream/.test(ur.headers['content-type'] || '');
-      if (meter) meter.sse = sse;
+      if (meter) {
+        meter.sse = sse;
+        meter.onAbort = () => { try { up.destroy(); } catch {} try { res.end(); } catch {} endMeter(meter); };
+      }
       const feed = meter && sse ? makeSSEParser(meter) : null;
       const jsonBuf = meter && !sse ? [] : null;
-      ur.on('data', (c) => { res.write(c); if (feed) feed(c.toString('utf8')); else if (jsonBuf) jsonBuf.push(c); });
+      ur.on('data', (c) => { if (meter?.aborted) return; res.write(c); if (feed) feed(c.toString('utf8')); else if (jsonBuf) jsonBuf.push(c); });
       ur.on('end', () => {
         if (jsonBuf) { try { onEvent(meter, JSON.parse(Buffer.concat(jsonBuf).toString('utf8'))); } catch {} }
         if (meter) endMeter(meter);
@@ -474,21 +509,29 @@ function pollFiles() {
 setInterval(pollFiles, 400);
 
 // ---------------------------------------------------------------- server-side counter (cross-check)
-// vLLM / SGLang / llama.cpp expose a cumulative generated-token counter; its rate
-// is shown under the gauge as an independent check of the proxy's measurement.
-const METRIC_RE = /^(vllm:generation_tokens_total|sglang:generation_tokens_total|llamacpp:tokens_predicted_total)(\{[^}]*\})?\s+([0-9.eE+]+)/;
+// vLLM / llama.cpp expose a cumulative generated-token counter; SGLang exposes
+// live `sglang:gen_throughput` (its `generation_tokens_total` only increments on
+// request completion, so diffing it reads 0 during long generations).
+const METRIC_RE = /^(vllm:generation_tokens_total|llamacpp:tokens_predicted_total)(\{[^}]*\})?\s+([0-9.eE+]+)/;
+const GAUGE_RE = /^sglang:gen_throughput(\{[^}]*\})?\s+([0-9.eE+]+)/;
 let serverRate = null; const serverHist = [];
 const metricsUrls = [...new Set(lanes.map((l) => l.upstream).filter((u) => u !== 'mock'))].map((u) => cfg.metricsUrl || u.replace(/\/$/, '') + '/metrics');
 async function pollMetrics() {
   if (!metricsUrls.length || cfg.metricsUrl === false) return;
-  let total = 0, ok = false;
+  let total = 0, okCounter = false, gaugeSum = 0, okGauge = false;
   for (const u of metricsUrls) {
     try {
       const txt = await (await fetch(u, { signal: AbortSignal.timeout(2000) })).text();
-      for (const line of txt.split('\n')) { const m = line.match(METRIC_RE); if (m) { total += Number(m[3]); ok = true; } }
+      for (const line of txt.split('\n')) {
+        const gm = line.match(GAUGE_RE);
+        if (gm) { gaugeSum += Number(gm[2]); okGauge = true; continue; }
+        const m = line.match(METRIC_RE);
+        if (m) { total += Number(m[3]); okCounter = true; }
+      }
     } catch {}
   }
-  if (!ok) { serverRate = null; return; }
+  if (okGauge) { serverRate = Math.max(0, gaugeSum); return; }
+  if (!okCounter) { serverRate = null; return; }
   const now = Date.now(); serverHist.push([now, total]);
   while (serverHist.length > 2 && now - serverHist[0][0] > 2500) serverHist.shift();
   const [t0, v0] = serverHist[0];
@@ -501,10 +544,13 @@ setInterval(pollMetrics, 500);
 // and lane speeds are that rate split by each generating lane's share of the
 // tokens received over the last 10 s. This keeps lane speeds live even when the
 // server delivers a lane's stream in bursts (e.g. vLLM tool parsers under load).
-const SHARE_MS = 10000;
+const SHARE_MS = 2500;
 function laneRates(now) {
   const raw = run.lanes.map((L) => laneRate(L, now));
-  if (serverRate == null || run.phase !== 'racing') return { rates: raw, agg: raw.reduce((a, b) => a + b, 0), source: 'proxy' };
+  const rawAgg = raw.reduce((a, b) => a + b, 0);
+  if (serverRate == null || run.phase !== 'racing' || (serverRate <= 0 && rawAgg > 0)) {
+    return { rates: raw, agg: rawAgg, source: 'proxy' };
+  }
   const w = run.lanes.map((L) => {
     if (L.share.length && now - L.share[0][0] > SHARE_MS) L.share = L.share.filter((e) => now - e[0] <= SHARE_MS);
     if (L.done || !L.inflight.size) return 0;
@@ -555,7 +601,7 @@ setInterval(() => {
     views.forEach((v, i) => run.lanes[i].hist.push(Math.round(v.rate)));
   }
   broadcast('tick', { now, source: lr.source, phase: run.phase, goAt: run.goAt, endAt: run.endAt, agg: Math.round(agg * 10) / 10, aggPeak: Math.round(run.aggPeak), lanes: views });
-}, 100);
+}, 200);
 
 // ---------------------------------------------------------------- http
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.wasm': 'application/wasm', '.mp4': 'video/mp4', '.woff2': 'font/woff2' };
