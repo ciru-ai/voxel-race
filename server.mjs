@@ -19,6 +19,7 @@ import {
   probeUpstream,
   applyWireThinking,
   stripImagesIfDisabled,
+  pruneOldImages,
 } from './lib/model-caps.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -152,7 +153,7 @@ const WINDOW_MS = 1500;
 
 function laneTokens(L) {
   let live = 0;
-  for (const r of L.inflight) live += r.live;
+  for (const r of L.inflight) live += r.live + (r.bufferedEst || 0);
   return Math.round(L.tokensDone + live);
 }
 
@@ -191,7 +192,7 @@ function makeUnescaper() {
 
 function newMeter(li) {
   const L = run.lanes[li];
-  const r = { li, est: 0, live: 0, exact: null, prompt: null, firstAt: 0, lastAt: 0, unesc: makeUnescaper(), startAt: Date.now(), repTok: '', repCount: 0, onAbort: null, aborted: false };
+  const r = { li, est: 0, live: 0, bufferedEst: 0, bufNoted: false, exact: null, prompt: null, firstAt: 0, lastAt: 0, unesc: makeUnescaper(), startAt: Date.now(), repTok: '', repCount: 0, repBuf: '', repSince: 0, onAbort: null, aborted: false };
   L.inflight.add(r); L.requests++;
   if (!L.done) L.state = 'prefill';
   return r;
@@ -210,19 +211,42 @@ function pushTail(L, kind, text) {
   while (L.tail.length > 6) L.tail.shift();
 }
 
+function detectPhraseLoop(buf) {
+  // Detect any 4..160 char pattern (with at least one alphanumeric char) repeating
+  // consecutively >= 8 times at the tail of buf (>= 96 chars total).
+  const n = buf.length;
+  if (n < 128) return null;
+  for (let p = 4; p <= 160; p++) {
+    const need = Math.max(8, Math.ceil(96 / p));
+    if (p * need > n) break;
+    const pat = buf.slice(n - p);
+    if (!/[a-zA-Z0-9]/.test(pat)) continue;
+    let ok = true;
+    for (let k = 2; k <= need; k++) {
+      if (buf.slice(n - p * k, n - p * (k - 1)) !== pat) { ok = false; break; }
+    }
+    if (ok) return { pat, reps: need };
+  }
+  return null;
+}
+
+function abortLoop(r, L, reason) {
+  r.aborted = true;
+  const msg = `\n[loop-guard] aborted runaway repetition (${reason})\n`;
+  pushTail(L, 'call', msg);
+  if (run.dir) fs.appendFile(path.join(run.dir, `lane-${r.li + 1}.log`), msg, () => {});
+  r.onAbort();
+}
+
 function emit(r, kind, text) {
   if (!text || r.aborted) return;
   const L = run.lanes[r.li];
-  // Runaway repetition / reserved-token loop guard (e.g. <|reserved_token_...|> x 80)
+  // 1) Single-token loop guard (e.g. <|reserved_token_...|> x 80)
   if (text.length <= 48 && text.trim()) {
     if (text === r.repTok) {
       r.repCount++;
       if (r.repCount >= 80 && r.onAbort) {
-        r.aborted = true;
-        const msg = `\n[loop-guard] aborted runaway repetition (${r.repCount}x ${JSON.stringify(text.slice(0, 32))})\n`;
-        pushTail(L, 'call', msg);
-        if (run.dir) fs.appendFile(path.join(run.dir, `lane-${r.li + 1}.log`), msg, () => {});
-        r.onAbort();
+        abortLoop(r, L, `${r.repCount}x ${JSON.stringify(text.slice(0, 32))}`);
         return;
       }
     } else {
@@ -233,6 +257,20 @@ function emit(r, kind, text) {
     r.repTok = '';
     r.repCount = 0;
   }
+  // 2) Multi-token phrase loop guard (checked every ~128 chars over last 1600 chars)
+  if (r.onAbort) {
+    r.repBuf += text;
+    r.repSince += text.length;
+    if (r.repBuf.length > 1600) r.repBuf = r.repBuf.slice(-1600);
+    if (r.repSince >= 128) {
+      r.repSince = 0;
+      const hit = detectPhraseLoop(r.repBuf);
+      if (hit) {
+        abortLoop(r, L, `${hit.reps}x phrase ${JSON.stringify(hit.pat.slice(0, 48))}`);
+        return;
+      }
+    }
+  }
   const now = Date.now();
   const prev = r.lastAt;
   if (!r.firstAt) r.firstAt = now;
@@ -242,6 +280,8 @@ function emit(r, kind, text) {
   r.est += est;
   const n = est * L.ratio;
   r.live += n;
+  if (r.bufferedEst > 0) r.bufferedEst = Math.max(0, r.bufferedEst - n);
+  r.bufNoted = false;
   // A server that holds tokens back (buffered tool arguments, non-streamed
   // replies) delivers them in one burst: spread the burst over the silent gap
   // it covers instead of reading it as an instantaneous spike.
@@ -371,6 +411,7 @@ function proxy(req, res, li, rest, search) {
         if (isGen) {
           if (applyWireThinking(j, rest, caps, settings.thinking)) mutated = true;
           if (stripImagesIfDisabled(j, settings.vision)) mutated = true;
+          else if (settings.vision && pruneOldImages(j, cfg.maxImagesPerRequest ?? 4)) mutated = true;
         }
         if (mutated) body = Buffer.from(JSON.stringify(j));
       } catch {}
@@ -582,7 +623,7 @@ setInterval(pollFiles, 400);
 // vLLM / llama.cpp expose a cumulative generated-token counter; SGLang exposes
 // live `sglang:gen_throughput` (its `generation_tokens_total` only increments on
 // request completion, so diffing it reads 0 during long generations).
-const METRIC_RE = /^(vllm:generation_tokens_total|llamacpp:tokens_predicted_total)(\{[^}]*\})?\s+([0-9.eE+]+)/;
+const METRIC_RE = /^(vllm:generation_tokens_total|llamacpp:tokens_predicted_total|loom_serve_server_output_tokens_total)(\{[^}]*\})?\s+([0-9.eE+]+)/;
 const GAUGE_RE = /^sglang:gen_throughput(\{[^}]*\})?\s+([0-9.eE+]+)/;
 let serverRate = null; const serverHist = [];
 const metricsUrls = [...new Set(lanes.map((l) => l.upstream).filter((u) => u !== 'mock'))].map((u) => cfg.metricsUrl || u.replace(/\/$/, '') + '/metrics');
@@ -592,9 +633,14 @@ async function pollMetrics() {
   for (const u of metricsUrls) {
     try {
       const txt = await (await fetch(u, { signal: AbortSignal.timeout(2000) })).text();
+      // Halogen exposes llamacpp:tokens_predicted_total, but only increments it
+      // on request completion (not live per token); skip it so we fall back to
+      // live proxy stream metering instead of reading 0-5 t/s during long turns.
+      const isHalogen = /^halogen:/m.test(txt);
       for (const line of txt.split('\n')) {
         const gm = line.match(GAUGE_RE);
         if (gm) { gaugeSum += Number(gm[2]); okGauge = true; continue; }
+        if (isHalogen) continue;
         const m = line.match(METRIC_RE);
         if (m) { total += Number(m[3]); okCounter = true; }
       }
@@ -615,20 +661,49 @@ setInterval(pollMetrics, 500);
 // tokens received over the last 10 s. This keeps lane speeds live even when the
 // server delivers a lane's stream in bursts (e.g. vLLM tool parsers under load).
 const SHARE_MS = 2500;
+const BUFFERED_SILENT_MS = 1200;
+function latestMeter(L) {
+  let m = null;
+  for (const r of L.inflight) m = r;
+  return m;
+}
 function laneRates(now) {
   const raw = run.lanes.map((L) => laneRate(L, now));
   const rawAgg = raw.reduce((a, b) => a + b, 0);
+  const buffered = new Set();
   if (serverRate == null || run.phase !== 'racing' || (serverRate <= 0 && rawAgg > 0)) {
-    return { rates: raw, agg: rawAgg, source: 'proxy' };
+    return { rates: raw, agg: rawAgg, source: 'proxy', buffered };
   }
-  const w = run.lanes.map((L) => {
+  const sums = run.lanes.map((L) => {
     if (L.share.length && now - L.share[0][0] > SHARE_MS) L.share = L.share.filter((e) => now - e[0] <= SHARE_MS);
     if (L.done || !L.inflight.size) return 0;
     let sum = 0; for (const [, n] of L.share) sum += n;
-    return Math.max(sum, 1);
+    return sum;
+  });
+  const streamingSums = sums.filter((s) => s > 0);
+  const avgStreamW = streamingSums.length
+    ? streamingSums.reduce((a, b) => a + b, 0) / streamingSums.length
+    : 1;
+  const hiddenExtra = serverRate > rawAgg + 5;
+  const w = run.lanes.map((L, i) => {
+    if (L.done || !L.inflight.size) return 0;
+    if (sums[i] > 0) return Math.min(sums[i], avgStreamW * 2);
+    const m = latestMeter(L);
+    // A lane that already started streaming and then went SSE-silent (e.g. Loom
+    // or Halogen buffering a large <tool_call> until EOS) is still decoding at
+    // the server; give it an equal share of the live server rate instead of 0.
+    if (m && m.firstAt && now - m.lastAt >= BUFFERED_SILENT_MS) {
+      buffered.add(i);
+      return avgStreamW;
+    }
+    if (m && !m.firstAt && hiddenExtra && now - m.startAt >= 3000) {
+      buffered.add(i);
+      return avgStreamW;
+    }
+    return streamingSums.length ? 0 : 1;
   });
   const tot = w.reduce((a, b) => a + b, 0);
-  return { rates: w.map((x) => (tot ? (serverRate * x) / tot : 0)), agg: tot ? serverRate : 0, source: 'server' };
+  return { rates: w.map((x) => (tot ? (serverRate * x) / tot : 0)), agg: tot ? serverRate : 0, source: 'server', buffered };
 }
 
 function laneView(i, now, rate) {
@@ -654,9 +729,25 @@ function snapshot() {
 }
 
 let lastHist = 0;
+let lastTick = Date.now();
 setInterval(() => {
   const now = Date.now();
+  const dtSec = Math.min(1, Math.max(0, (now - lastTick) / 1000));
+  lastTick = now;
   const lr = laneRates(now);
+  for (const i of lr.buffered) {
+    const L = run.lanes[i];
+    const m = latestMeter(L);
+    const r = lr.rates[i];
+    if (m && r > 1) {
+      m.bufferedEst += r * dtSec;
+      if (!L.done && m.firstAt) L.state = 'writing';
+      if (!m.bufNoted && now - (m.lastAt || m.startAt) >= 2500) {
+        m.bufNoted = true;
+        pushTail(L, 'call', '\n▸ writing tool call (buffered by server)…\n');
+      }
+    }
+  }
   const views = lanes.map((_, i) => laneView(i, now, lr.rates[i]));
   const agg = lr.agg;
   views.forEach((v, i) => {
