@@ -18,6 +18,7 @@ import {
   toPiThinkingArg,
   probeUpstream,
   applyWireThinking,
+  hasImageParts,
   stripImagesIfDisabled,
   pruneOldImages,
 } from './lib/model-caps.mjs';
@@ -120,6 +121,7 @@ async function refreshCapabilities() {
   probeDone = true;
   caps = buildCapabilities(cfg, lanes, info);
   settings.thinking = normalizeLevel(settings.thinking, caps.levels);
+  if (caps.visionSupported === false) settings.vision = false;
   console.log(`detected model profile: ${caps.familyName} (${caps.family}) · thinking=[${caps.levels.join(', ')}] · vision=${caps.visionSupported ?? 'optional'}`);
   broadcast('settings', getSettingsView());
   return true;
@@ -397,6 +399,8 @@ function laneFromRequest(req, url) {
   return null;
 }
 
+const MULTIMODAL_REJECT_RE = /multimodal|image.{0,32}not\s*support|does\s*not\s*support.{0,32}(image|vision|multimodal)|vision.{0,32}not\s*support|cannot\s*(read|process|accept)\s*image|no\s*vision/i;
+
 function proxy(req, res, li, rest, search) {
   const lane = lanes[li];
   if (!lane) { res.writeHead(404); return res.end('no such lane'); }
@@ -406,6 +410,8 @@ function proxy(req, res, li, rest, search) {
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     let body = Buffer.concat(chunks);
+    let parsedPayload = null;
+    let hadImages = false;
     let isGen = req.method === 'POST' && /(chat\/completions|\/responses|\/messages|\/completions)$/.test(rest);
     if (isGen && body.length) {
       try {
@@ -418,48 +424,83 @@ function proxy(req, res, li, rest, search) {
         }
         if (isGen) {
           if (applyWireThinking(j, rest, caps, settings.thinking)) mutated = true;
-          if (stripImagesIfDisabled(j, settings.vision)) mutated = true;
-          else if (settings.vision && pruneOldImages(j, cfg.maxImagesPerRequest ?? 4)) mutated = true;
+          const allowVision = settings.vision && caps.visionSupported !== false;
+          if (stripImagesIfDisabled(j, allowVision)) mutated = true;
+          else if (allowVision && pruneOldImages(j, cfg.maxImagesPerRequest ?? 4)) mutated = true;
+          hadImages = hasImageParts(j);
+          parsedPayload = j;
         }
         if (mutated) body = Buffer.from(JSON.stringify(j));
       } catch {}
     }
-    const headers = { ...req.headers };
-    for (const h of ['host', 'connection', 'content-length', 'accept-encoding', 'x-race-lane', 'keep-alive', 'transfer-encoding']) delete headers[h];
-    headers['x-race-lane'] = String(li + 1);
+    const baseHeaders = { ...req.headers };
+    for (const h of ['host', 'connection', 'content-length', 'accept-encoding', 'x-race-lane', 'keep-alive', 'transfer-encoding']) delete baseHeaders[h];
+    baseHeaders['x-race-lane'] = String(li + 1);
     const key = envRef(lane.apiKey);
     const sentKey = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || req.headers['x-api-key'] || '';
     if (key) {
-      if (headers['x-api-key']) headers['x-api-key'] = key; else headers.authorization = `Bearer ${key}`;
-    } else if (/^race-lane-\d+$/.test(sentKey)) { delete headers.authorization; delete headers['x-api-key']; }
-    headers['content-length'] = String(body.length);
+      if (baseHeaders['x-api-key']) baseHeaders['x-api-key'] = key; else baseHeaders.authorization = `Bearer ${key}`;
+    } else if (/^race-lane-\d+$/.test(sentKey)) { delete baseHeaders.authorization; delete baseHeaders['x-api-key']; }
     const meter = isGen && run.phase !== 'idle' ? newMeter(li) : null;
     const mod = target.protocol === 'https:' ? https : http;
-    const up = mod.request(target, { method: req.method, headers }, (ur) => {
-      const h2 = { ...ur.headers }; delete h2['content-length']; delete h2.connection; delete h2['transfer-encoding'];
-      res.writeHead(ur.statusCode, h2);
-      const sse = /event-stream/.test(ur.headers['content-type'] || '');
-      if (meter) {
-        meter.sse = sse;
-        meter.onAbort = () => { try { up.destroy(); } catch {} try { res.end(); } catch {} endMeter(meter); };
-      }
-      const feed = meter && sse ? makeSSEParser(meter) : null;
-      const jsonBuf = meter && !sse ? [] : null;
-      ur.on('data', (c) => { if (meter?.aborted) return; res.write(c); if (feed) feed(c.toString('utf8')); else if (jsonBuf) jsonBuf.push(c); });
-      ur.on('end', () => {
-        if (jsonBuf) { try { onEvent(meter, JSON.parse(Buffer.concat(jsonBuf).toString('utf8'))); } catch {} }
-        if (meter) endMeter(meter);
-        res.end();
+    let activeUp = null;
+    res.on('close', () => { if (meter && !res.writableFinished) { endMeter(meter); try { activeUp?.destroy(); } catch {} } });
+
+    function sendUpstream(reqBody, retriedNoVision) {
+      const headers = { ...baseHeaders, 'content-length': String(reqBody.length) };
+      const up = mod.request(target, { method: req.method, headers }, (ur) => {
+        const h2 = { ...ur.headers }; delete h2['content-length']; delete h2.connection; delete h2['transfer-encoding'];
+        // Safety net: if an upstream rejects a multimodal payload on a text-only
+        // model, strip images, disable vision for the run, and retry transparently.
+        if (!retriedNoVision && hadImages && parsedPayload && ur.statusCode >= 400 && ur.statusCode < 500) {
+          const errChunks = [];
+          ur.on('data', (c) => errChunks.push(c));
+          ur.on('end', () => {
+            const errBuf = Buffer.concat(errChunks);
+            const errTxt = errBuf.toString('utf8');
+            if (MULTIMODAL_REJECT_RE.test(errTxt) && stripImagesIfDisabled(parsedPayload, false)) {
+              caps.visionSupported = false;
+              settings.vision = false;
+              broadcast('settings', getSettingsView());
+              const note = `\n[proxy] upstream rejected multimodal input (${ur.statusCode}) — stripped images & retrying\n`;
+              if (run.dir) fs.appendFile(path.join(run.dir, `lane-${li + 1}.log`), note, () => {});
+              console.log(`lane ${li + 1}: upstream rejected multimodal input — stripped images and retrying`);
+              sendUpstream(Buffer.from(JSON.stringify(parsedPayload)), true);
+              return;
+            }
+            if (meter) endMeter(meter);
+            res.writeHead(ur.statusCode, h2);
+            res.end(errBuf);
+          });
+          ur.on('error', () => { if (meter) endMeter(meter); if (!res.headersSent) res.writeHead(502); res.end(); });
+          return;
+        }
+        res.writeHead(ur.statusCode, h2);
+        const sse = /event-stream/.test(ur.headers['content-type'] || '');
+        if (meter) {
+          meter.sse = sse;
+          meter.onAbort = () => { try { up.destroy(); } catch {} try { res.end(); } catch {} endMeter(meter); };
+        }
+        const feed = meter && sse ? makeSSEParser(meter) : null;
+        const jsonBuf = meter && !sse ? [] : null;
+        ur.on('data', (c) => { if (meter?.aborted) return; res.write(c); if (feed) feed(c.toString('utf8')); else if (jsonBuf) jsonBuf.push(c); });
+        ur.on('end', () => {
+          if (jsonBuf) { try { onEvent(meter, JSON.parse(Buffer.concat(jsonBuf).toString('utf8'))); } catch {} }
+          if (meter) endMeter(meter);
+          res.end();
+        });
+        ur.on('error', () => { if (meter) endMeter(meter); res.end(); });
       });
-      ur.on('error', () => { if (meter) endMeter(meter); res.end(); });
-    });
-    up.on('error', (e) => {
-      if (meter) endMeter(meter);
-      if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: `voxel-race proxy: upstream ${base} unreachable: ${e.message}` } }));
-    });
-    res.on('close', () => { if (meter && !res.writableFinished) { endMeter(meter); up.destroy(); } });
-    up.end(body);
+      activeUp = up;
+      up.on('error', (e) => {
+        if (meter) endMeter(meter);
+        if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `voxel-race proxy: upstream ${base} unreachable: ${e.message}` } }));
+      });
+      up.end(reqBody);
+    }
+
+    sendUpstream(body, false);
   });
 }
 
@@ -813,7 +854,7 @@ const server = http.createServer((req, res) => {
         try {
           const j = JSON.parse(Buffer.concat(bufs).toString('utf8') || '{}');
           if (j.thinking !== undefined) settings.thinking = normalizeLevel(j.thinking, caps.levels);
-          if (typeof j.vision === 'boolean') settings.vision = j.vision;
+          if (typeof j.vision === 'boolean') settings.vision = caps.visionSupported === false ? false : j.vision;
         } catch {
           res.writeHead(400, { 'content-type': 'application/json' });
           return res.end(JSON.stringify({ ok: false, error: 'invalid json' }));

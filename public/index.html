@@ -582,16 +582,19 @@ function renderSettings(st) {
   bt.title = thinkTip;
 
   const bv = $('b-vision');
-  const vOn = !!st.vision;
-  bv.innerHTML = `IMG: ${vOn ? 'ON' : 'OFF'} <span style="opacity:.6">V</span>`;
+  const noVision = st.visionSupported === false;
+  const vOn = !noVision && !!st.vision;
+  bv.innerHTML = noVision ? 'IMG: N/A' : `IMG: ${vOn ? 'ON' : 'OFF'} <span style="opacity:.6">V</span>`;
   bv.classList.toggle('on', vOn);
-  bv.disabled = !!st.locked;
-  const vSup = st.visionSupported === true ? 'supported by model' : st.visionSupported === false ? 'model reports no vision support' : 'optional';
-  const vTip = `Image / preview.png inspection (${vSup})${st.locked ? ' · locked while racing' : ' · press V to toggle'}`;
+  bv.disabled = !!st.locked || noVision;
+  const vSup = st.visionSupported === true ? 'supported by model' : noVision ? 'model does not support multimodal images' : 'optional';
+  const vTip = noVision
+    ? `Image / preview.png inspection (${vSup})`
+    : `Image / preview.png inspection (${vSup})${st.locked ? ' · locked while racing' : ' · press V to toggle'}`;
   bv.title = vTip;
 
   const bvBadge = $('badge-vision');
-  bvBadge.textContent = `IMG: ${vOn ? 'ON' : 'OFF'}`;
+  bvBadge.textContent = noVision ? 'IMG: N/A' : `IMG: ${vOn ? 'ON' : 'OFF'}`;
   bvBadge.className = 'pill' + (vOn ? ' active' : '');
   bvBadge.title = vTip;
 }
@@ -607,7 +610,7 @@ function cycleThinking() {
   saveSettings({ thinking: levels[(idx + 1) % levels.length] });
 }
 function toggleVision() {
-  if (!settingsState || settingsState.locked) return;
+  if (!settingsState || settingsState.locked || settingsState.visionSupported === false) return;
   saveSettings({ vision: !settingsState.vision });
 }
 $('sel-think').onchange = (e) => saveSettings({ thinking: e.target.value });
