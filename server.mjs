@@ -149,7 +149,8 @@ function broadcast(type, data) {
 }
 
 // ---------------------------------------------------------------- metering
-const WINDOW_MS = 1500;
+const WINDOW_MS = 4000;
+const RATE_MIN_SPAN_MS = 1000;
 
 function laneTokens(L) {
   let live = 0;
@@ -158,12 +159,19 @@ function laneTokens(L) {
 }
 
 function laneRate(L, now) {
-  if (L.window.length && now - L.window[0][0] > WINDOW_MS) L.window = L.window.filter((e) => now - e[0] <= WINDOW_MS);
+  if (L.done) return 0;
+  if (L.window.length && now - L.window[0][0] >= WINDOW_MS) L.window = L.window.filter((e) => now - e[0] < WINDOW_MS);
   if (!L.window.length) return 0;
   let sum = 0, oldest = now; for (const [t, n] of L.window) { sum += n; if (t < oldest) oldest = t; }
-  // Average over the window, but over less time while a lane has only just
-  // started producing tokens so the first second isn't under-read.
-  const span = Math.min(WINDOW_MS, Math.max(300, now - oldest));
+  // Use the full window once a request has been streaming >= WINDOW_MS so a
+  // mid-stream pause (e.g. chunked prefill on another lane) doesn't reset the
+  // denominator to a tiny startup span and spike TPS on the next burst.
+  let activeSince = 0;
+  for (const r of L.inflight) {
+    if (r.firstAt && (!activeSince || r.firstAt < activeSince)) activeSince = r.firstAt;
+  }
+  const elapsed = activeSince ? now - Math.min(oldest, activeSince) : WINDOW_MS;
+  const span = Math.min(WINDOW_MS, Math.max(RATE_MIN_SPAN_MS, elapsed));
   return (sum / span) * 1000;
 }
 
@@ -649,7 +657,7 @@ async function pollMetrics() {
   if (okGauge) { serverRate = Math.max(0, gaugeSum); return; }
   if (!okCounter) { serverRate = null; return; }
   const now = Date.now(); serverHist.push([now, total]);
-  while (serverHist.length > 2 && now - serverHist[0][0] > 2500) serverHist.shift();
+  while (serverHist.length > 2 && now - serverHist[0][0] > 3500) serverHist.shift();
   const [t0, v0] = serverHist[0];
   serverRate = now > t0 ? Math.max(0, ((total - v0) / (now - t0)) * 1000) : null;
 }
@@ -660,7 +668,7 @@ setInterval(pollMetrics, 500);
 // and lane speeds are that rate split by each generating lane's share of the
 // tokens received over the last 10 s. This keeps lane speeds live even when the
 // server delivers a lane's stream in bursts (e.g. vLLM tool parsers under load).
-const SHARE_MS = 2500;
+const SHARE_MS = 4000;
 const BUFFERED_SILENT_MS = 1200;
 function latestMeter(L) {
   let m = null;

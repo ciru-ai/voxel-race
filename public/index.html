@@ -423,8 +423,8 @@ function frame(ts) {
   const dt = lastFrame ? ts - lastFrame : 33;
   if (dt < 32) return; // cap at ~30fps to keep browser CPU minimal
   lastFrame = ts;
-  const alphaAgg = 1 - Math.exp(-dt / 140);
-  const alphaLane = 1 - Math.exp(-dt / 160);
+  const alphaAgg = 1 - Math.exp(-dt / 350);
+  const alphaLane = 1 - Math.exp(-dt / 350);
   const now = Date.now() + offset;
   // countdown
   document.body.classList.toggle('racing', S.phase === 'racing' || S.phase === 'countdown');
