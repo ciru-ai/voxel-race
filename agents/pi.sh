@@ -52,4 +52,7 @@ extra=()
 if [ -n "${RACE_THINKING:-}" ]; then
   extra+=(--thinking "$RACE_THINKING")
 fi
+if [ -f "$RACE_DIR/AGENTS.md" ]; then
+  extra+=(--no-context-files --append-system-prompt "$RACE_DIR/AGENTS.md")
+fi
 exec pi --agent-dir "$dir" --session-dir "$dir/sessions" -p --provider race --model "$RACE_MODEL" "${extra[@]}" "$RACE_PROMPT"
