@@ -484,10 +484,11 @@ function proxy(req, res, li, rest, search) {
         const feed = meter && sse ? makeSSEParser(meter) : null;
         const jsonBuf = meter && !sse ? [] : null;
         // SSE keepalive: Loom and RCS servers hold a tool call's arguments until the call
-        // is complete, so a big file write can send nothing for many minutes. Clients
-        // give up after ~5 idle minutes (pi/Bun: "The operation timed out.") and redo the
-        // whole turn. While upstream is silent between events, send an SSE comment line,
-        // which SSE parsers ignore, so the client connection never looks idle.
+        // is complete, so a big file write can send nothing for many minutes. pi fails a
+        // stream after 360 s without data ("The operation timed out.", whatever its
+        // httpIdleTimeoutMs) and redoes the whole turn. While upstream is silent between
+        // events, send an SSE comment line, which SSE parsers ignore, so the client
+        // connection never looks idle.
         let lastByteAt = Date.now(), atBoundary = true;
         const keepalive = sse ? setInterval(() => {
           if (res.writableEnded || meter?.aborted) return;

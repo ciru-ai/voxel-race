@@ -48,16 +48,6 @@ const cfg = {
 fs.writeFileSync(outPath, JSON.stringify(cfg, null, 2) + '\n');
 NODE
 
-# Local servers (Loom, RCS) send a tool call's arguments only once the call is complete,
-# so writing a large index.html can stream nothing for 5+ minutes at 8-lane speeds. pi's
-# default 5-minute idle timeout (httpIdleTimeoutMs) then aborts the turn and retries it
-# from scratch. Allow up to an hour of silence per request.
-cat > "$dir/settings.json" <<'JSON'
-{
-  "httpIdleTimeoutMs": 3600000
-}
-JSON
-
 extra=()
 if [ -n "${RACE_THINKING:-}" ]; then
   extra+=(--thinking "$RACE_THINKING")
