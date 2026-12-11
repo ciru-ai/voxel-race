@@ -48,6 +48,12 @@ const cfg = {
 fs.writeFileSync(outPath, JSON.stringify(cfg, null, 2) + '\n');
 NODE
 
+# Ride out a server restart instead of quitting the lane. pi's default (3
+# retries, 2/4/8 s) gives up after 14 s; 8 retries capped at 60 s wait ~4 min.
+cat > "$dir/settings.json" <<JSON
+{ "retry": { "enabled": true, "maxRetries": ${RACE_RETRIES:-8}, "baseDelayMs": 2000, "maxAgentDelayMs": 60000 } }
+JSON
+
 extra=()
 if [ -n "${RACE_THINKING:-}" ]; then
   extra+=(--thinking "$RACE_THINKING")
