@@ -444,7 +444,10 @@ function proxy(req, res, li, rest, search) {
     const meter = isGen && run.phase !== 'idle' ? newMeter(li) : null;
     const mod = target.protocol === 'https:' ? https : http;
     let activeUp = null;
-    res.on('close', () => { if (meter && !res.writableFinished) { endMeter(meter); try { activeUp?.destroy(); } catch {} } });
+    // A client that leaves (lane reset, agent killed, or a request outside a race)
+    // must take its upstream request with it; otherwise the server keeps generating
+    // and holding memory for nobody.
+    res.on('close', () => { if (res.writableFinished) return; if (meter) endMeter(meter); try { activeUp?.destroy(); } catch {} });
 
     function sendUpstream(reqBody, retriedNoVision) {
       const headers = { ...baseHeaders, 'content-length': String(reqBody.length) };
