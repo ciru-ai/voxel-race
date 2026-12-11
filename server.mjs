@@ -483,13 +483,31 @@ function proxy(req, res, li, rest, search) {
         }
         const feed = meter && sse ? makeSSEParser(meter) : null;
         const jsonBuf = meter && !sse ? [] : null;
-        ur.on('data', (c) => { if (meter?.aborted) return; res.write(c); if (feed) feed(c.toString('utf8')); else if (jsonBuf) jsonBuf.push(c); });
+        // SSE keepalive: Loom and RCS servers hold a tool call's arguments until the call
+        // is complete, so a big file write can send nothing for many minutes. Clients
+        // give up after ~5 idle minutes (pi/Bun: "The operation timed out.") and redo the
+        // whole turn. While upstream is silent between events, send an SSE comment line,
+        // which SSE parsers ignore, so the client connection never looks idle.
+        let lastByteAt = Date.now(), atBoundary = true;
+        const keepalive = sse ? setInterval(() => {
+          if (res.writableEnded || meter?.aborted) return;
+          if (atBoundary && Date.now() - lastByteAt >= 20000) { res.write(': keepalive\n\n'); lastByteAt = Date.now(); }
+        }, 5000) : null;
+        const stopKeepalive = () => { if (keepalive) clearInterval(keepalive); };
+        res.on('close', stopKeepalive);
+        ur.on('data', (c) => {
+          if (meter?.aborted) return;
+          res.write(c); lastByteAt = Date.now();
+          if (sse) { const s = c.toString('utf8'); atBoundary = /\n\r?\n$/.test(s); }
+          if (feed) feed(c.toString('utf8')); else if (jsonBuf) jsonBuf.push(c);
+        });
         ur.on('end', () => {
+          stopKeepalive();
           if (jsonBuf) { try { onEvent(meter, JSON.parse(Buffer.concat(jsonBuf).toString('utf8'))); } catch {} }
           if (meter) endMeter(meter);
           res.end();
         });
-        ur.on('error', () => { if (meter) endMeter(meter); res.end(); });
+        ur.on('error', () => { stopKeepalive(); if (meter) endMeter(meter); res.end(); });
       });
       activeUp = up;
       up.on('error', (e) => {
