@@ -7,6 +7,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -589,7 +590,43 @@ function finishLane(i, how = 'done') {
   if (L.done || run.phase === 'idle' || run.phase === 'countdown') return;
   L.done = true; L.finishAt = Date.now(); L.state = how;
   if (how === 'done') L.rank = run.lanes.filter((x) => x.rank).length + 1;
-  if (run.lanes.every((x) => x.done)) { run.phase = 'finished'; run.endAt = Date.now(); writeResults(); broadcast('settings', getSettingsView()); generateContactSheet(true); }
+  if (run.lanes.every((x) => x.done)) {
+    run.phase = 'finished'; run.endAt = Date.now(); writeResults(); broadcast('settings', getSettingsView());
+    // Worlds that finished earlier already have tiles; the sheet renders only what is left.
+    tileQueue.length = 0;
+    if (tileProc) sheetAfterTiles = true; else generateContactSheet(true);
+  } else {
+    queueTile(i + 1);
+  }
+}
+
+// Render each world's sheet tile as soon as its lane finishes, one at a time and at
+// low CPU priority so the lanes still racing are not slowed.
+const tileQueue = [];
+let tileProc = null;
+let sheetAfterTiles = false;
+function queueTile(lane) {
+  if (!run.dir || tileQueue.includes(lane)) return;
+  tileQueue.push(lane);
+  pumpTiles();
+}
+function pumpTiles() {
+  if (tileProc || !tileQueue.length || !run.dir) return;
+  const lane = tileQueue.shift();
+  const child = spawn(process.execPath, [path.join(HERE, 'lib', 'contact-sheet.mjs'), '--run', run.dir, '--tile', String(lane)], { stdio: ['ignore', 'ignore', 'pipe'] });
+  try { os.setPriority(child.pid, 10); } catch {}
+  child.stderr.on('data', () => {});
+  const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 120000);
+  tileProc = child;
+  child.on('exit', () => {
+    clearTimeout(killer);
+    if (tileProc === child) tileProc = null;
+    if (sheetAfterTiles) { sheetAfterTiles = false; generateContactSheet(true); } else pumpTiles();
+  });
+}
+function stopTiles() {
+  tileQueue.length = 0; sheetAfterTiles = false;
+  if (tileProc) { try { tileProc.kill('SIGKILL'); } catch {} tileProc = null; }
 }
 
 function unfinishLane(i) {
@@ -687,7 +724,7 @@ function generateContactSheet(force = false) {
   });
 }
 
-function resetRace() { stopAll(); run = freshRun(); sheetState = { busy: false, ready: false, error: null, v: 0 }; broadcast('hello', snapshot()); }
+function resetRace() { stopAll(); stopTiles(); run = freshRun(); sheetState = { busy: false, ready: false, error: null, v: 0 }; broadcast('hello', snapshot()); }
 
 // ---------------------------------------------------------------- file watcher
 function pollFiles() {
