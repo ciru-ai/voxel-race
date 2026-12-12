@@ -589,7 +589,7 @@ function finishLane(i, how = 'done') {
   if (L.done || run.phase === 'idle' || run.phase === 'countdown') return;
   L.done = true; L.finishAt = Date.now(); L.state = how;
   if (how === 'done') L.rank = run.lanes.filter((x) => x.rank).length + 1;
-  if (run.lanes.every((x) => x.done)) { run.phase = 'finished'; run.endAt = Date.now(); writeResults(); broadcast('settings', getSettingsView()); generateContactSheet(false); }
+  if (run.lanes.every((x) => x.done)) { run.phase = 'finished'; run.endAt = Date.now(); writeResults(); broadcast('settings', getSettingsView()); generateContactSheet(true); }
 }
 
 function unfinishLane(i) {
@@ -643,12 +643,18 @@ function stopAll() {
 }
 
 let sheetState = { busy: false, ready: false, error: null, v: 0 };
+let sheetRerun = false;
 function activeRunDir() {
   if (run.dir) return run.dir;
+  // Several dashboards share runs/: only ever pick this dashboard's own newest race.
   try {
     const runsRoot = path.resolve(HERE, cfg.runsDir || 'runs');
-    const dirs = fs.readdirSync(runsRoot).sort().reverse();
-    if (dirs.length) return path.join(runsRoot, dirs[0]);
+    for (const d of fs.readdirSync(runsRoot).sort().reverse()) {
+      try {
+        const rc = JSON.parse(fs.readFileSync(path.join(runsRoot, d, 'race-config.json'), 'utf8'));
+        if ((rc.config || rc).port === cfg.port) return path.join(runsRoot, d);
+      } catch {}
+    }
   } catch {}
   return null;
 }
@@ -656,21 +662,28 @@ function generateContactSheet(force = false) {
   const dir = activeRunDir();
   if (!dir) return;
   const out = path.join(dir, 'contact-sheet.png');
+  // Never start a second render over a running one, and don't report an older file as done meanwhile.
+  if (sheetState.busy) { if (force) sheetRerun = true; return; }
   if (!force && fs.existsSync(out)) {
     sheetState = { busy: false, ready: true, error: null, v: sheetState.v + 1 };
     broadcast('sheet', sheetState);
     return;
   }
-  if (sheetState.busy) return;
+  sheetRerun = false;
   if (run.dir) writeResults();
-  sheetState = { busy: true, ready: fs.existsSync(out), error: null, v: sheetState.v };
+  sheetState = { busy: true, ready: fs.existsSync(out), error: null, v: sheetState.v, startedAt: Date.now() };
   broadcast('sheet', sheetState);
   const child = spawn(process.execPath, [path.join(HERE, 'lib', 'contact-sheet.mjs'), '--run', dir, '--base', SELF], { stdio: ['ignore', 'pipe', 'pipe'] });
   let errTxt = '';
   child.stderr.on('data', (d) => { errTxt += d.toString(); });
+  // The script limits itself; this is the backstop so "busy" can never stick.
+  const killer = setTimeout(() => { errTxt += '\ncontact sheet killed after 5 min'; try { child.kill('SIGKILL'); } catch {} }, 300000);
   child.on('exit', (code) => {
-    sheetState = { busy: false, ready: code === 0 && fs.existsSync(out), error: code === 0 ? null : (errTxt.trim().slice(-240) || `exit ${code}`), v: sheetState.v + 1 };
+    clearTimeout(killer);
+    const lastErr = errTxt.split('\n').filter((l) => l.trim() && !l.startsWith('[sheet ')).join('\n').trim();
+    sheetState = { busy: false, ready: code === 0 && fs.existsSync(out), error: code === 0 ? null : (lastErr.slice(-240) || `exit ${code}`), v: sheetState.v + 1 };
     broadcast('sheet', sheetState);
+    if (sheetRerun) generateContactSheet(true);
   });
 }
 

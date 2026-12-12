@@ -496,21 +496,38 @@ function showBoard() {
 }
 function hideBoard() { $('board').style.display = 'none'; }
 let sheetState = { busy: false, ready: false, error: null, v: 0 };
+let sheetTimer = null, sheetBusySince = 0;
+function sheetBusyText() {
+  const s = Math.max(0, Math.round((Date.now() - sheetBusySince) / 1000));
+  return `Capturing all 8 worlds at 2560×1440… ${s} s (usually 30–60 s)`;
+}
 function updateSheetUI(st) {
   sheetState = st || sheetState;
   const img = $('sheet-img'), msg = $('sheet-msg'), lbl = $('sheet-st');
   if (sheetState.busy) {
+    if (!sheetTimer) {
+      sheetBusySince = sheetState.startedAt || Date.now();
+      sheetTimer = setInterval(() => { if (sheetState.busy) $('sheet-msg').textContent = sheetBusyText(); }, 1000);
+    }
     lbl.textContent = 'Rendering 4×2 contact sheet…';
-    msg.textContent = 'Capturing all 8 worlds at 2560×1440 (~15s)…';
+    msg.textContent = sheetBusyText();
     msg.style.display = 'block';
-  } else if (sheetState.ready) {
+    return;
+  }
+  if (sheetTimer) { clearInterval(sheetTimer); sheetTimer = null; }
+  if (sheetState.ready) {
     lbl.textContent = 'Contact Sheet (2560×1440)';
     msg.style.display = 'none';
     img.src = '/api/contact-sheet.png?v=' + (sheetState.v || Date.now());
     img.style.display = 'block';
   } else if (sheetState.error) {
     lbl.textContent = 'Contact Sheet Error';
-    msg.textContent = String(sheetState.error).replace(/\x1b\[[0-9;]*m/g, '');
+    msg.textContent = String(sheetState.error).replace(/\x1b\[[0-9;]*m/g, '') + ' — press regenerate to try again.';
+    msg.style.display = 'block';
+    img.style.display = 'none';
+  } else {
+    lbl.textContent = 'Contact Sheet';
+    msg.textContent = 'No contact sheet yet — press regenerate.';
     msg.style.display = 'block';
     img.style.display = 'none';
   }
